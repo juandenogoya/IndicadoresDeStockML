@@ -541,6 +541,26 @@ DATABASE_URL=Railway sin importar el shell env. Opciones para forzar local:
   esa parcial se persistiria con la fecha de hoy y bloquearia la barra real al
   cierre (regla #10). Fix 18/6/2026, commit c3c1892.
 
+### Recovery (Paso 1): pedir un rango NO garantiza todas sus ruedas (incidente 24/9/2026, hallado 16/12)
+- El 24/9 el Paso 1 pidio [2026-09-22, 2026-09-23] para 200 tickers y yahooquery
+  devolvio UNA sola fila (la del 23/9) para 140, sin error ni aviso
+  (`logs/rutina/20260924_1625/02_paso1.log`, `filas=1`). `recovery_incremental` detecta
+  pendientes por `MAX(fecha)`: con el 23/9 cargado el ticker "estaba al dia" y el 22/9
+  quedo vacio casi 3 meses. El hueco del 2026-08-28 (157 tickers) probablemente salio
+  igual. Misma familia que `scan_fecha` y `features_sector`: mirar el maximo nunca falla.
+- Quien lo ve: `chequeo_rutina.py` (huecos en el medio; avisa, no frena). El recovery NO
+  lo evita ni lo reintenta. Relleno manual: docs/checklist_recovery_manual.md, CASO E.
+- 22/9 RELLENADO el 16/12/2026: 139 filas, vecinas identicas a la DB; SCCO llevado a la
+  escala de sus vecinas (x1,0100, ver "Splits"); WBD irrecuperable (deslistado e inactivo,
+  el detector no lo cuenta). Derivadas recalculadas en el orden del CASO E. Registrado en
+  `ft_cambios` (`relleno_hueco_20260922`, DATOS, no corta, efectiva 2026-12-16).
+- **ARREGLO A MEDIAS**: `src/utils/recovery_huecos.py` (puro, 6 tests) tiene la logica:
+  huecos de las ultimas 10 ruedas, pedir desde una rueda ANTES del hueco, detectar la
+  descarga incompleta, rellenar un hueco solo si las vecinas coinciden con la DB (0,01%)
+  y la cola nueva siempre. **NO esta conectado a `scripts/recovery_incremental.py`**:
+  hasta entonces el Paso 1 puede volver a dejar un hueco asi. Los pasos de la
+  integracion estan en el docstring del modulo.
+
 ### Opciones snapshot -- irrecuperabilidad
 - yfinance/Yahoo solo expone la chain VIGENTE. Una vez abre el mercado del dia
   siguiente (13:30 UTC durante DST), las strikes/contratos del cierre
@@ -1089,6 +1109,12 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 - OJO al integrarlo en otro script: `chequeo_diario(usar_lock=False)` cuando el
   proceso YA tiene el lock de yfinance (caso recovery_incremental) -- pedirlo de
   nuevo aborta el proceso entero.
+- **SCCO: costura de escala x1,0100 en 2026-11-02, SIN CORREGIR** (hallada 16/12/2026).
+  Su dividendo trimestral se paga en ACCIONES (~1%): Yahoo re-ajusto la historia y
+  precios_diarios quedo con el tramo 7/8-30/10 a x1,0100 del nominal y desde el 3/11 a
+  x1,0000. El detector no lo ve (1% no parece un split) y `compute_opciones_derivadas`
+  avisa "SCCO close vs captura 1,1%". Corregirlo seria por divisor, como un split, y no
+  se hizo.
 
 ### PostgreSQL ON CONFLICT
 - Requiere unique index **FULL** (sin clausula WHERE).
@@ -1180,6 +1206,7 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 | `scripts/manual/chequeo_rutina.py` | Guard de coherencia de la rutina diaria (LOCAL). Distingue ANTIGUEDAD (todo viejo pero alineado = la convencion del proyecto, NO frena) de MEZCLA (tablas con fechas distintas entre si = decisiones con datos cruzados, SI frena). Reporta que .bat arregla cada tabla y aparte el caso IRRECUPERABLE (falta el crudo de opciones). Lo corre `ft_run_diario.bat` despues del paso [0b] y ANTES del primer bot; `set FT_IGNORAR_FRESCURA=1` lo saltea. Motor puro: `src/utils/estado_pipeline.py`. Informa ademas los HUECOS en el medio de la serie (ultimas 252 ruedas de precios/indicadores/features; avisa, no frena; excepciones verificadas en `HUECOS_CONOCIDOS`; `--solo-huecos`) y la ultima corrida de cada paso (`rutina_corridas`) |
 | `src/utils/contexto_sectorial.py` | Modulo PURO (stdlib) con los sectores que quedan SIN features sectoriales (Real Estate n=3, Utilities n=1) y la marca "Sin contexto sectorial". FUENTE UNICA: la importan el productor (`sector_features` arma su WHERE desde la constante), `feature_calculator` (las 11 columnas), el scanner, Telegram y el MCP. La marca se DERIVA del sector en cada lectura -- sin columna nueva y retroactiva sobre toda la historia de `alertas_scanner` |
 | `src/utils/estado_pipeline.py` | Modulo PURO del diagnostico de la rutina (sin DB ni Streamlit). Registro de tablas -> etiqueta / si es INSUMO de decisiones / que .bat la arregla, mas `diagnosticar()` y `resumen()`. FUENTE UNICA: lo comparten chequeo_rutina.py y la banda de estado del dashboard, para que no haya dos definiciones de "estan alineados los datos". **`Tabla.columna` es SIEMPRE la fecha de DATOS**; el reloj de corrida va aparte en `columna_registro` y se informa pero NO entra en el diagnostico (ver patrones criticos: incidente 2/9/2026) |
+| `src/utils/recovery_huecos.py` | Modulo PURO (16/12/2026, **SIN CONECTAR**): logica para que `recovery_incremental` no deje huecos en el medio de precios_diarios (incidente 24/9). `ultimas_ruedas` / `huecos_recientes` (ultimas 10 ruedas, respeta `HUECOS_CONOCIDOS`) / `rango_descarga` (una rueda antes del primer hueco) / `evaluar_descarga` (nuevas, faltan, vecinas) / `comparar_vecinas` (tolerancia 0,01%: si no coinciden cambio la escala y el hueco NO se rellena) / `a_insertar` (la cola entra siempre, los huecos solo con vecinas OK; nunca reescribe una rueda). Los pasos para conectarlo estan en su docstring. Ver patrones criticos, "Recovery (Paso 1)" |
 | `src/indicators/estructura.py` / `src/indicators/velas.py` | Modulos PUROS (numpy+pandas) de estructura de mercado con swings CONFIRMADOS (el swing existe N barras despues de su barra; sin swings provisionales) y patrones de vela con definicion clasica y contexto. INVARIANTES por test: la fila de una fecha no cambia con barras nuevas. Reemplazo en paralelo de market_structure.py (historia con futuro) y de los patrones de precio_accion.py. Sirven para diario y semanal (`tope_dias`). Los usa ya el semanal de mtf_context y del dashboard. Ver docs/estructura_velas.md |
 | `scripts/compute_estructura_velas.py` | Escribe `features_estructura` + `features_velas` (LOCAL). Calcula sobre la historia completa de cada ticker (segundos) y persiste desde la primera rueda que falta, con 10 de solape; ticker sin filas se escribe entero. `--crear --completo` (carga inicial) / `--tickers` / `--dry-run` / `--status`. Paso 2c de cron_diario (no frena si falla); `splits.py corregir` lo corre con `--completo` |
 | `scripts/ml/entrenar_ml_v3.py` | Fase 3a de la Tarea 23: entrena y valida el modelo v3 sobre `features_estructura` con la particion y compuertas PRE-REGISTRADAS (doc sec. 9.5). Walk-forward purgado de 6 folds en el 80% de desarrollo, dos brazos (53 vs 29 features), lockbox del 20% final que solo se abre si pasa la compuerta 1. `--solo-wf` / `--dry-run` / `--estructura vieja` (control de diagnostico). RESULTADO: no pasa, no hay v3, lockbox sin abrir |
@@ -1197,7 +1224,7 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 | `src/utils/catalogo_tecnico.py` (+ `scripts/manual/exportar_catalogo.py`) | CATALOGO de lo que el proyecto calcula y de como estan programadas las estrategias, para experimentar con parametros y scores. El modulo es DATOS PUROS (stdlib): 77 indicadores con su funcion, umbral, tabla de origen y defecto conocido; la ficha conceptual de las 11 logicas; los 6 scores desarmados condicion por condicion; que insumo y que parametro usa cada logica; el mapa estrategia -> .py que la implementa; y 12 reglas de METODO medidas en este repo. El exportador arma el .xlsx (18 hojas) leyendo los PARAMETROS de `ft_estrategias` (LOCAL) -- lo que de verdad corrio -- y AVISA si difieren de `ft_setup_estrategias.py`. `--check` valida sin escribir (sale 2 si hay avisos). El .xlsx es derivado y gitignoreado; guards en tests/test_catalogo_tecnico.py. **OJO: `ft_estrategias.parametros` es un REGISTRO, no configuracion** -- ver el patron critico |
 | `scripts/forward_testing/ft_bot_smc_v3.py` (+ `ft_scoring_estructura.py`) | Estrategias FT_SMC_v3_N5 / FT_SMC_v3_N3 (`--ventana 5\|3`): la MISMA regla de FT_SMC_v1 (el score se importa de `ft_scoring`, no se reimplementa) leyendo `features_estructura` (swings CONFIRMADOS) + `features_velas`. El loader aliasa las columnas de N a los nombres `*_10` que espera el score, ancla el lookback a la ultima rueda de DATOS (no al reloj) y valida que la ventana este persistida. Ver docs/forward_testing/estrategias/SMC_v3.md |
 | `scripts/oneshot/discontinuar_estrategias_ft.py` | Baja de una estrategia FT (generico): liquida las posiciones abiertas al ultimo cierre con `motivo_salida=ESTRATEGIA_DISCONTINUADA`, `activa=FALSE` y imprime el cierre en numeros para la ficha. `--dry-run` / `--estrategias`. Se uso el 17/9/2026 con FT_COMBO_v1 y FT_SMC_v2. Despues: `ft_compute_equity.py --rebuild`, `ft_cambios.py add` y sacar el bot del .bat |
-| `scripts/forward_testing/ft_compute_equity.py` | Reconstruye la equity MARCADA A MERCADO (`ft_equity_diaria`) desde ft_operaciones + precios_diarios. Idempotente, `--rebuild`/`--check`. Control de cuadre del cash contra ft_estrategias |
+| `scripts/forward_testing/ft_compute_equity.py` | Reconstruye la equity MARCADA A MERCADO (`ft_equity_diaria`) desde ft_operaciones + precios_diarios. Idempotente, `--rebuild`/`--check`. Control de cuadre del cash contra ft_estrategias. OJO (16/12/2026, sin arreglar): arranca la ventana sin equity previa, asi que `--desde` deja NULL el `retorno_dia_pct` del PRIMER dia que recalcula (y por el codigo, la corrida nocturna sin argumentos el del ultimo dia ya calculado, sin verificar en datos); `--rebuild` lo llena. Arreglo: sembrar la equity previa con la fila anterior de la tabla |
 | `src/utils/ft_metricas.py` | Modulo PURO de metricas de riesgo (max DD, Sharpe con IC95%, Sortino, IR, beta) y de trade (expectancy, profit factor, payoff). Sin DB ni config |
 | `src/utils/ft_tramos.py` | Modulo PURO para MEDIR UN CAMBIO: corta la historia de cada estrategia en tramos por `ft_cambios` y compara antes/despues contra un GRUPO DE CONTROL (las no afectadas, mismos dias) y contra el universo, con IC95 de Welch; expectancy en diferencia-en-diferencias. INSUFICIENTE sin numero por debajo de 20 ruedas / 10 ops por lado. Tambien `ic95_bootstrap` (Sortino). Ver docs/forward_testing/METRICAS.md sec. 12 |
 | `scripts/forward_testing/ft_cambios.py` | CLI del registro `ft_cambios`: `add` (valida dia habil/estrategias/clave; avisa si ya hubo corridas con ese dato o si queda sin control; `--dry-run`) y `list`. Registrar ANTES de desplegar cualquier cambio que toque decisiones de FT |

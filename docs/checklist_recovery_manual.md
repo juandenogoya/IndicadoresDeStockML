@@ -215,20 +215,35 @@ Las alertas dependen de: `precios_diarios` + `features_precio_accion` +
 **Sintoma**: `chequeo_rutina.py` (o el final del Paso 1) informa "Huecos en el medio
 de la serie". `status_local.bat` y el recovery NO lo ven: miran `MAX(fecha)`, y la
 rueda siguiente ya se cargo. Asi quedo 2026-08-28 sin precio para 157 de 200 tickers
-durante dos semanas.
+durante dos semanas, y 2026-09-22 para 140 durante casi tres meses.
+
+**Como pasa** (hallado el 16/12/2026 en `logs/rutina/20260924_1625/02_paso1.log`): el
+Paso 1 pide un rango de ruedas y yahooquery a veces devuelve solo la ultima, sin error.
+El 24/9 pidio el 22 y el 23/9 y para 140 tickers vino solo el 23; el recovery lo dio por
+bueno porque solo mira `MAX(fecha)`. El arreglo (`src/utils/recovery_huecos.py`) esta
+escrito y probado pero **todavia no esta conectado** al recovery: hasta entonces, el
+relleno es este manual.
 
 El detector avisa y no frena: todavia no hay herramienta que rellene sola. Relleno
-manual aplicado el 12/9/2026 (unos 5 minutos de maquina):
+manual aplicado el 12/9/2026 (2026-08-28, unos 5 minutos de maquina) y el 16/12/2026
+(2026-09-22):
 
-1. Bajar la rueda faltante y sus vecinas con `yahooquery_loader.download_batch` y
-   **validar que las vecinas coincidan con la DB** antes de mezclar (dio 0,0000% en
-   los 158 tickers). Si no coinciden, el ticker cambio de base (split, ajuste): parar.
-2. Insertar SOLO las filas faltantes en `precios_diarios`.
+1. Bajar la rueda faltante y sus vecinas con `yahooquery_loader.download_batch` (con
+   el lock de yfinance) y **validar que las vecinas coincidan con la DB** antes de
+   mezclar (dio 0,0000% en los 158 tickers del 28/8 y en 138 de 139 del 22/9). Si no
+   coinciden, el ticker cambio de base (split, ajuste): parar y mirarlo aparte. Caso
+   del 22/9: SCCO tenia sus vecinas a x1,0100 de Yahoo (dividendo en ACCIONES, ver
+   "Splits" en CLAUDE.md) y se inserto llevado a esa escala, con aprobacion. Un control
+   extra barato: el close de la rueda contra `precios_nominales`.
+2. Insertar SOLO las filas faltantes en `precios_diarios` (`ON CONFLICT DO NOTHING`).
 3. Recomputar las derivadas con las herramientas existentes, en este orden:
    `procesar_indicadores_ticker` por ticker (500 barras, como el recovery);
    `procesar_features_precio_accion` y `_market_structure` (bulk, ~2 min);
+   `compute_estructura_velas.py --tickers <los rellenados> --completo`;
    `backfill_zscore_tickers(desde)`; `compute_opciones_derivadas.py --desde`;
-   `ft_compute_equity.py --desde`.
+   `ft_compute_equity.py --desde` y despues `--rebuild` (el `--desde` deja NULL el
+   retorno del primer dia que recalcula; `--rebuild` lo llena sin cambiar nada mas).
+   Al final, `auditar_features_tablas.py --tickers <los rellenados>`.
    Features sectoriales (`scoring_tecnico` + `features_sector`, insumo del scanner
    ML): el Paso 2 recalcula solo las ultimas 10 ruedas. Si el hueco es mas viejo,
    correr completos `scripts/legacy_ml/03_calcular_scoring.py` y
@@ -242,7 +257,13 @@ manual aplicado el 12/9/2026 (unos 5 minutos de maquina):
 
 Huecos verificados como irrecuperables (Yahoo no tiene la barra) van en
 `HUECOS_CONOCIDOS` de `src/utils/estado_pipeline.py`: se informan aparte y no cuentan.
-Hoy: FISV 2025-11-12.
+Hoy: FISV 2025-11-12. Un ticker dado de baja no hace falta agregarlo: el detector mira
+solo los activos (WBD, deslistado el 14/10, quedo sin el 22/9 porque Yahoo ya no tiene
+su serie).
+
+`veredictos_universo_diario` NO se rellena con este procedimiento:
+`compute_veredictos_universo.py` calcula solo la ultima rueda y no tiene `--fecha`. Al
+16/12/2026 le faltan 8 ruedas entre el 1/9 y el 15/12.
 
 ---
 
