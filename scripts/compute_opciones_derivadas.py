@@ -27,8 +27,16 @@ cargada, sus tickers caen al precio de la captura y se avisa.
 Target SIEMPRE local: NO carga .env.local, usa get_local_engine() (lee .env directo).
 Todas las funciones reciben el engine local explicito. Idempotente (UPSERT / UPDATE).
 
+Sin argumentos (lo que corre el paso [0b] de ft_run_diario) calcula la COLA: todas las
+fechas del crudo posteriores a la ultima rueda derivada, en orden, mas la ultima del crudo
+(16/12/2026). Antes calculaba SOLO la ultima: si una corrida de la rutina no llegaba a FT,
+la siguiente sincronizaba dos ruedas y la del medio quedaba sin derivar para siempre
+(2026-09-15, 09-22, 09-29 y 11-13). Los huecos que queden en el medio por otra via no se
+rellenan solos: se avisan aca y en chequeo_rutina, con el `--desde` que los rellena.
+La logica vive en src/utils/estado_pipeline.derivadas_opciones (pura, con tests).
+
 Uso:
-    python scripts/compute_opciones_derivadas.py                     # ultima fecha en snapshot local
+    python scripts/compute_opciones_derivadas.py                     # la cola pendiente (o la ultima fecha)
     python scripts/compute_opciones_derivadas.py --fecha 2026-06-05
     python scripts/compute_opciones_derivadas.py --desde 2026-04-18  # todas las fechas >= desde, en orden
 """
@@ -333,6 +341,37 @@ def fechas_desde(engine, desde: date) -> list:
             "WHERE fecha_snapshot >= :d ORDER BY fecha_snapshot"), {"d": desde}).fetchall()]
 
 
+def estado_derivadas(engine) -> dict:
+    """derivadas_opciones() sobre la DB local: cola pendiente y huecos en el medio."""
+    from src.utils.estado_pipeline import derivadas_opciones, TABLAS_DERIVADAS_OPCIONES
+    with engine.connect() as conn:
+        crudo = [r[0] for r in conn.execute(text(
+            "SELECT DISTINCT fecha_snapshot FROM opciones_snapshot")).fetchall()]
+        existentes = {r[0] for r in conn.execute(text(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'public' AND table_name = ANY(:n)"),
+            {"n": list(TABLAS_DERIVADAS_OPCIONES)}).fetchall()}
+        por_tabla = {t: [r[0] for r in conn.execute(text(
+            f"SELECT DISTINCT fecha FROM {t}")).fetchall()]
+            for t in TABLAS_DERIVADAS_OPCIONES if t in existentes}
+    return derivadas_opciones(crudo, por_tabla)
+
+
+def fechas_default(engine) -> list:
+    """La cola pendiente mas la ultima fecha del crudo (que el sync re-baja y puede
+    traer tickers nuevos), en orden. Avisa los huecos en el medio sin rellenarlos."""
+    from src.utils.estado_pipeline import resumen_derivadas_opciones
+    est = estado_derivadas(engine)
+    if est["n"]:
+        log(f"[WARN] {est['n']} rueda(s) del crudo sin derivar EN EL MEDIO de la serie "
+            f"(no se rellenan solas):")
+        for x in resumen_derivadas_opciones(est):
+            log(f"         {x}")
+    with engine.connect() as conn:
+        ultima = conn.execute(text("SELECT MAX(fecha_snapshot) FROM opciones_snapshot")).scalar()
+    return sorted(set(est["cola"]) | ({ultima} if ultima else set()))
+
+
 def run(fecha: date = None, desde: date = None):
     engine = get_local_engine()
 
@@ -346,19 +385,25 @@ def run(fecha: date = None, desde: date = None):
             computar_fecha(engine, f)
         return
 
-    if fecha is None:
-        with engine.connect() as conn:
-            fecha = conn.execute(text("SELECT MAX(fecha_snapshot) FROM opciones_snapshot")).scalar()
-    if fecha is None:
+    if fecha is not None:
+        computar_fecha(engine, fecha)
+        return
+
+    fechas = fechas_default(engine)
+    if not fechas:
         log("No hay datos en opciones_snapshot local. Nada que computar.")
         return
-    computar_fecha(engine, fecha)
+    if len(fechas) > 1:
+        log(f"Cola pendiente: {len(fechas)} fechas ({fechas[0]} .. {fechas[-1]}), en orden.")
+    for f in fechas:
+        computar_fecha(engine, f)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Computa derivadas de opciones en LOCAL desde el crudo")
     grupo = parser.add_mutually_exclusive_group()
-    grupo.add_argument("--fecha", help="YYYY-MM-DD (default: ultima fecha en opciones_snapshot local)")
+    grupo.add_argument("--fecha", help="YYYY-MM-DD (default: la cola pendiente del crudo local, "
+                                       "en orden, o la ultima fecha si no hay cola)")
     grupo.add_argument("--desde", help="YYYY-MM-DD: recalcula TODAS las fechas >= desde, en orden "
                                        "(los z-scores usan la historia previa)")
     args = parser.parse_args()

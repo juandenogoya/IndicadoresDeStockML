@@ -15,6 +15,7 @@ import pytest
 from src.utils.estado_pipeline import (
     TABLAS, ANCLA, CRUDO_OPCIONES, diagnosticar, enumerar, resumen, _a_fecha,
     huecos_intermedios, resumen_huecos, HUECOS_CONOCIDOS,
+    derivadas_opciones, resumen_derivadas_opciones, TABLAS_DERIVADAS_OPCIONES,
 )
 
 D1 = date(2026, 9, 1)   # ultimo cierre
@@ -84,6 +85,106 @@ def test_resumen_huecos_agrupa_por_rueda_y_acepta_fechas_como_texto():
     res = {"huecos": {"2026-08-28": ["A", "B", "C", "D", "E", "F", "G"]}}
     assert resumen_huecos(res) == ["2026-08-28: 7 tickers (A, B, C, D, E y 2 mas)"]
     assert resumen_huecos({"huecos": {H28: ["SCCO"]}}) == ["2026-08-28: 1 ticker (SCCO)"]
+
+
+# -- derivadas de opciones sin calcular (16/12/2026) ---------------------------
+
+# El caso real: la rutina no corrio el miercoles 16/9 y la del jueves sincronizo
+# el crudo del 15/9 y del 16/9; el paso [0b] derivo solo el 16/9.
+S14, S15, S16, S17 = (date(2026, 9, 14), date(2026, 9, 15),
+                      date(2026, 9, 16), date(2026, 9, 17))
+
+
+def _derivadas_en(*fechas):
+    return {t: set(fechas) for t in TABLAS_DERIVADAS_OPCIONES}
+
+
+def test_rueda_del_medio_sin_derivar_es_hueco_aunque_el_max_este_al_dia():
+    res = derivadas_opciones([S14, S15, S16], _derivadas_en(S14, S16))
+    assert res["huecos"] == {S15: sorted(TABLAS_DERIVADAS_OPCIONES)}
+    assert res["n"] == 1 and res["desde"] == S15 and res["cola"] == []
+
+
+def test_dos_ruedas_nuevas_de_crudo_son_cola_no_hueco():
+    # Lo que ve el paso [0b] el jueves: las dos van a la cola, en orden. Con el
+    # default viejo (solo el MAX) el 15/9 se perdia.
+    res = derivadas_opciones([S14, S15, S16], _derivadas_en(S14))
+    assert res["cola"] == [S15, S16]
+    assert res["n"] == 0 and res["huecos"] == {}
+
+
+def test_todo_derivado_no_tiene_cola_ni_huecos():
+    res = derivadas_opciones([S14, S15], _derivadas_en(S14, S15))
+    assert res["cola"] == [] and res["n"] == 0 and res["desde"] is None
+
+
+def test_paso_que_fallo_en_una_tabla_deja_la_rueda_en_la_cola():
+    # computar_fecha sigue de largo si un paso levanta excepcion: el resumen
+    # quedo en S15 y el pcr_plazo no. El tope es el minimo de los MAX.
+    por_tabla = _derivadas_en(S14, S15)
+    por_tabla["opciones_pcr_plazo_diario"] = {S14}
+    res = derivadas_opciones([S14, S15], por_tabla)
+    assert res["cola"] == [S15] and res["n"] == 0
+
+
+def test_hueco_en_una_sola_tabla_nombra_la_tabla():
+    por_tabla = _derivadas_en(S14, S15, S16)
+    por_tabla["opciones_sector_zscore_diario"] = {S14, S16}
+    res = derivadas_opciones([S14, S15, S16], por_tabla)
+    assert res["huecos"] == {S15: ["opciones_sector_zscore_diario"]}
+
+
+def test_rueda_sin_crudo_no_es_hueco_de_derivadas():
+    # Captura perdida: no hay nada que derivar. Se mide contra el crudo, no
+    # contra el calendario.
+    res = derivadas_opciones([S14, S16], _derivadas_en(S14, S16))
+    assert res["n"] == 0 and res["cola"] == []
+
+
+def test_crudo_que_llega_tarde_es_hueco():
+    # Replay del spool: el 15/9 entra al crudo cuando el 16/9 ya esta derivado.
+    res = derivadas_opciones([S14, S15, S16, S17], _derivadas_en(S14, S16))
+    assert res["huecos"] == {S15: sorted(TABLAS_DERIVADAS_OPCIONES)}
+    assert res["cola"] == [S17]
+
+
+def test_sin_derivadas_todo_el_crudo_es_cola():
+    assert derivadas_opciones([S15, S14], {})["cola"] == [S14, S15]
+    vacias = {t: set() for t in TABLAS_DERIVADAS_OPCIONES}
+    assert derivadas_opciones([S14], vacias)["cola"] == [S14]
+
+
+def test_sin_crudo_no_hay_nada():
+    res = derivadas_opciones([], _derivadas_en(S14))
+    assert res["cola"] == [] and res["n"] == 0
+
+
+def test_derivadas_acepta_fechas_como_texto_y_timestamp():
+    res = derivadas_opciones(["2026-09-14", datetime(2026, 9, 15, 23, 0), "2026-09-16"],
+                             {t: ["2026-09-14", "2026-09-16"] for t in TABLAS_DERIVADAS_OPCIONES})
+    assert list(res["huecos"]) == [S15]
+
+
+def test_resumen_derivadas_da_el_comando_desde_la_primera_rueda():
+    por_tabla = _derivadas_en(S14, S16, S17)
+    por_tabla["opciones_resumen_diario"].add(S15)
+    res = derivadas_opciones([S14, S15, S16, S17], por_tabla)
+    lineas = resumen_derivadas_opciones(res)
+    assert lineas[0] == ("2026-09-15: falta en opciones_pcr_plazo_diario, "
+                         "opciones_sector_pcr_plazo_diario, opciones_sector_zscore_diario, "
+                         "opciones_zscore_diario")
+    assert lineas[-1].endswith("compute_opciones_derivadas.py --desde 2026-09-15")
+
+
+def test_resumen_derivadas_sobrevive_a_la_serializacion_de_la_rutina():
+    # rutina_diaria guarda solo n / huecos / conocidos, con las fechas como texto.
+    res = {"n": 2, "conocidos": [],
+           "huecos": {"2026-11-13": list(TABLAS_DERIVADAS_OPCIONES),
+                      "2026-09-15": list(TABLAS_DERIVADAS_OPCIONES)}}
+    lineas = resumen_derivadas_opciones(res)
+    assert lineas[0] == "2026-09-15: falta en las 5 tablas"
+    assert lineas[-1].endswith("--desde 2026-09-15")
+    assert resumen_derivadas_opciones({"n": 0, "huecos": {}}) == []
 
 
 # -- coercion de fechas ------------------------------------------------------

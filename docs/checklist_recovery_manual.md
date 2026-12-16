@@ -265,6 +265,24 @@ su serie).
 `compute_veredictos_universo.py` calcula solo la ultima rueda y no tiene `--fecha`. Al
 16/12/2026 le faltan 8 ruedas entre el 1/9 y el 15/12.
 
+### Variante: rueda de opciones con crudo y SIN DERIVAR (16/12/2026)
+
+**Sintoma**: `chequeo_rutina.py` informa "derivadas de opciones: N ruedas del crudo sin
+derivar". El crudo (`opciones_snapshot`) tiene la rueda, pero le faltan filas en alguna
+de las 5 derivadas (resumen, zscore, sector_zscore, pcr_plazo, sector_pcr_plazo).
+
+**Relleno**: el mismo aviso trae el comando, `python scripts/compute_opciones_derivadas.py
+--desde <primera rueda>`. Va DESDE la primera y no solo esa: los z-scores de lo que sigue
+(ventana de 60 filas) se calcularon sin ella. Escribe solo en LOCAL (no carga `.env.local`)
+y es idempotente; ~7 s por rueda. Si a la rueda le falta el close en `precios_diarios`,
+sus tickers toman el precio de la captura (`precio_fuente='snapshot'`): rellenar antes los
+precios (arriba) y despues correr el `--desde`.
+
+**Como pasaba**: hasta el 16/12/2026 el paso [0b] derivaba solo la ultima fecha del crudo,
+y una corrida que no llegaba a FT dejaba la del medio sin derivar (2026-09-15, 09-22, 09-29
+y 11-13). Hoy el paso calcula la cola entera; si el aviso aparece, la rueda entro tarde
+(replay del spool) o un paso de `computar_fecha` fallo en una sola tabla: mirar el log de FT.
+
 ---
 
 ## Reglas de oro

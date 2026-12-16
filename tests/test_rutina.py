@@ -185,6 +185,30 @@ def test_telegram_detalla_los_tickers_pendientes_con_su_ultimo_dato():
     assert R.estado_general(_corrida()) == "CON AVISOS"
 
 
+def test_telegram_avisa_derivadas_de_opciones_sin_calcular_con_el_comando():
+    # Como lo guarda rutina_diaria.buscar_huecos: fechas como texto, sin 'desde'.
+    c = _corrida()
+    c["pasos"][1]["huecos"]["opciones_derivadas"] = {
+        "n": 1, "conocidos": [],
+        "huecos": {"2026-09-15": ["opciones_pcr_plazo_diario", "opciones_resumen_diario"]}}
+    msg = R.mensaje_telegram(c)
+    assert "Derivadas de opciones sin calcular (1 rueda con crudo)" in msg
+    assert "2026-09-15: falta en opciones_pcr_plazo_diario, opciones_resumen_diario" in msg
+    assert "--desde 2026-09-15" in msg
+    assert "2026-09-10: 1 ticker (KO)" in msg      # los huecos de precios siguen igual
+    assert "Tambien en: opciones_derivadas" not in msg
+
+
+def test_solo_derivadas_de_opciones_tambien_es_aviso():
+    c = _corrida()
+    c["pasos"] = [dict(p, resultado=R.OK, notas=[], pendientes=None) for p in c["pasos"]]
+    c["pasos"][1]["huecos"] = {"precios_diarios": {"n": 0, "huecos": {}},
+                               "opciones_derivadas": {"n": 1, "huecos": {"2026-11-13": ["x"]}}}
+    assert R.estado_general(c) == "CON AVISOS"
+    txt = R.resumen_texto(c)
+    assert "Huecos en el medio de" not in txt and "--desde 2026-11-13" in txt
+
+
 def test_rutina_frenada_dice_como_retomar():
     c = _corrida(frenada_en="paso2", resultado_paso2=R.ERROR)
     txt = R.resumen_texto(c)

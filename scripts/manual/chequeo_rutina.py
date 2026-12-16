@@ -45,6 +45,11 @@ QUE FRENA Y QUE NO
     arreglar dejaria a los bots sin correr. Relleno manual:
     docs/checklist_recovery_manual.md, CASO E.
 
+    Las DERIVADAS DE OPCIONES (16/12/2026) se miden aparte, contra el crudo y
+    no contra el calendario: una rueda con snapshot y sin resumen / z-scores /
+    PCR por plazo. Asi quedaron 4 ruedas (sep-nov) porque el paso [0b] derivaba
+    solo la ultima fecha. Tambien avisa y no frena; da el `--desde` que rellena.
+
     El razonamiento vive en src/utils/estado_pipeline.py (modulo PURO,
     compartido con la banda de frescura del dashboard) para que no haya dos
     definiciones de "estan alineados los datos".
@@ -81,6 +86,8 @@ from src.utils.trading_calendar import (                     # noqa: E402
 from src.utils.estado_pipeline import (                       # noqa: E402
     TABLAS, diagnosticar, resumen, _a_fecha,
     TABLAS_HUECOS, RUEDAS_VENTANA_HUECOS, huecos_intermedios, resumen_huecos,
+    TABLAS_DERIVADAS_OPCIONES, CLAVE_DERIVADAS_OPCIONES, CRUDO_OPCIONES,
+    derivadas_opciones, resumen_derivadas_opciones,
 )
 from src.utils.rutina import PASOS, fmt_duracion             # noqa: E402
 
@@ -163,7 +170,28 @@ def leer_huecos(tablas=TABLAS_HUECOS, hasta=None):
             fechas.setdefault(tk, set()).add(_a_fecha(f))
         inicios = {tk: _a_fecha(f) for tk, f in zip(ini["ticker"], ini["inicio"])}
         out[tabla] = huecos_intermedios(fechas, ruedas, inicios=inicios)
+    opc = leer_derivadas_opciones()
+    if opc is not None:
+        out[CLAVE_DERIVADAS_OPCIONES] = opc
     return out
+
+
+def leer_derivadas_opciones():
+    """Ruedas del crudo de opciones sin derivar en el medio de la serie (16/12/2026).
+
+    Va junto a los huecos por tabla porque es la misma falla (un MAX al dia con
+    un hueco adentro) y asi lo recoge sin cambios la rutina, que guarda este dict
+    en rutina_corridas. Se mide contra el crudo, toda la historia (164 ruedas al
+    16/12/2026, ~2,5 s). None si falta el crudo o todas las derivadas."""
+    existentes = _tablas_existentes((CRUDO_OPCIONES,) + TABLAS_DERIVADAS_OPCIONES)
+    tablas = [t for t in TABLAS_DERIVADAS_OPCIONES if t in existentes]
+    if CRUDO_OPCIONES not in existentes or not tablas:
+        return None
+    crudo = query_df(f"SELECT DISTINCT fecha_snapshot AS fecha FROM {CRUDO_OPCIONES}")
+    por_tabla = {t: list(query_df(f"SELECT DISTINCT fecha FROM {t}")["fecha"]) for t in tablas}
+    res = derivadas_opciones(list(crudo["fecha"]), por_tabla)
+    res.pop("cola")   # lo pendiente al final es lo normal antes del paso [0b]
+    return res
 
 
 def lineas_huecos(huecos):
@@ -172,6 +200,15 @@ def lineas_huecos(huecos):
     if not huecos:
         out.append("    no se pudo revisar ninguna tabla")
         return out
+    huecos = dict(huecos)
+    opc = huecos.pop(CLAVE_DERIVADAS_OPCIONES, None)
+    if opc is not None:
+        if opc["n"]:
+            out.append(f"   !derivadas de opciones: {opc['n']} "
+                       f"{'rueda' if opc['n'] == 1 else 'ruedas'} del crudo sin derivar")
+            out += [f"      {x}" for x in resumen_derivadas_opciones(opc)]
+        else:
+            out.append("    derivadas de opciones: sin huecos contra el crudo")
     conocidos = set()
     for tabla, h in huecos.items():
         if h["n"]:

@@ -343,6 +343,102 @@ def huecos_intermedios(fechas_por_ticker: dict, ruedas, inicios: Optional[dict] 
             "conocidos": sorted(vistos), "n": n}
 
 
+# ── Derivadas de opciones: ruedas con crudo y sin derivar (16/12/2026) ────────
+#
+# El paso [0b] de ft_run_diario derivaba SOLO la ultima fecha del crudo. Cuando
+# una corrida de la rutina no llegaba a FT y la siguiente sincronizaba dos ruedas
+# de crudo, la del medio quedaba sin derivar para siempre: asi quedaron
+# 2026-09-15, 09-22 y 09-29 (miercoles sin rutina) y 11-13 (rutina cortada en el
+# Paso 3), en las cinco tablas. Ningun MAX(fecha) lo mostraba y TABLAS_HUECOS no
+# las miraba. Lo encontro una medicion del expected move, tres meses despues.
+#
+# Por eso esta funcion sirve a los dos lados: el default de
+# compute_opciones_derivadas calcula la COLA (y ya no deja el hueco), y
+# chequeo_rutina / la rutina avisan los HUECOS que queden por otra via (un crudo
+# que llega tarde por un replay del spool, un paso que fallo en una sola tabla:
+# computar_fecha sigue de largo si uno de sus pasos levanta excepcion).
+#
+# Se mide contra el CRUDO y no contra el calendario NYSE: una rueda sin snapshot
+# (captura perdida, irrecuperable) no tiene nada que derivar. La unidad es la
+# rueda entera: las cinco tablas se escriben juntas, fecha por fecha.
+
+TABLAS_DERIVADAS_OPCIONES = (
+    "opciones_resumen_diario", "opciones_zscore_diario",
+    "opciones_sector_zscore_diario", "opciones_pcr_plazo_diario",
+    "opciones_sector_pcr_plazo_diario",
+)
+
+# Clave con la que el resultado viaja junto a los huecos por tabla de
+# chequeo_rutina.leer_huecos (y de ahi al detalle de rutina_corridas).
+CLAVE_DERIVADAS_OPCIONES = "opciones_derivadas"
+
+COMANDO_DERIVADAS = "python scripts/compute_opciones_derivadas.py --desde"
+
+
+def derivadas_opciones(fechas_crudo, fechas_por_tabla: dict) -> dict:
+    """
+    Que ruedas del crudo de opciones faltan derivar, separadas en dos casos.
+
+    fechas_crudo     : fechas con filas en opciones_snapshot
+    fechas_por_tabla : {tabla derivada: fechas con filas}. Una tabla que no
+                       figura se ignora; una que figura vacia no tiene nada.
+
+    El TOPE es la ultima rueda a la que llegan TODAS las derivadas (el minimo de
+    los MAX): con un paso que fallo en la ultima rueda, esa rueda todavia es cola.
+
+    Returns {"cola":   [fechas del crudo POSTERIORES al tope, en orden] -- lo
+                        normal antes del paso [0b]; las calcula el default del
+                        script, no es un problema,
+             "huecos": {fecha: [tablas que no la tienen]} para las ruedas del
+                       crudo hasta el tope -- no se rellenan solas,
+             "conocidos": [] (misma forma que huecos_intermedios),
+             "n":      cantidad de ruedas con hueco,
+             "desde":  la primera rueda con hueco, o None. Se recalcula desde
+                       ahi: los z-scores de lo que sigue se calcularon sin ella}
+    """
+    crudo = sorted({_a_fecha(f) for f in (fechas_crudo or ())} - {None})
+    por_tabla = {t: {_a_fecha(f) for f in fs} - {None}
+                 for t, fs in (fechas_por_tabla or {}).items()}
+    vacio = {"cola": [], "huecos": {}, "conocidos": [], "n": 0, "desde": None}
+    if not crudo:
+        return vacio
+    if not por_tabla or any(not fs for fs in por_tabla.values()):
+        return dict(vacio, cola=crudo)
+
+    tope = min(max(fs) for fs in por_tabla.values())
+    huecos = {}
+    for d in crudo:
+        if d > tope:
+            continue
+        faltan = sorted(t for t, fs in por_tabla.items() if d not in fs)
+        if faltan:
+            huecos[d] = faltan
+    return {"cola": [d for d in crudo if d > tope], "huecos": huecos,
+            "conocidos": [], "n": len(huecos),
+            "desde": min(huecos) if huecos else None}
+
+
+def resumen_derivadas_opciones(res: dict, max_fechas: int = 10) -> list:
+    """Una linea por rueda sin derivar + el comando que la rellena. Acepta las
+    fechas como date o como texto (el resultado serializado a JSON); sin
+    'desde' (lo descarta la serializacion de la rutina) lo deduce."""
+    huecos = (res or {}).get("huecos") or {}
+    if not huecos:
+        return []
+    total = len(TABLAS_DERIVADAS_OPCIONES)
+    items = sorted(huecos.items(), key=lambda kv: str(kv[0]))
+    out = []
+    for f, tablas in items[:max_fechas]:
+        cuales = (f"las {total} tablas" if len(tablas) >= total
+                  else ", ".join(sorted(tablas)))
+        out.append(f"{str(f)[:10]}: falta en {cuales}")
+    if len(items) > max_fechas:
+        out.append(f"... y {len(items) - max_fechas} ruedas mas")
+    desde = res.get("desde") or items[0][0]
+    out.append(f"Rellenar (recalcula en orden): {COMANDO_DERIVADAS} {str(desde)[:10]}")
+    return out
+
+
 def resumen_huecos(res: dict, max_fechas: int = 10, max_tickers: int = 5) -> list:
     """Una linea por rueda con hueco: 'AAAA-MM-DD: N tickers (A, B, ... y M mas)'.
     Acepta las fechas como date o como texto (el resultado serializado a JSON)."""

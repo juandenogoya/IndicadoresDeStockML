@@ -32,7 +32,9 @@ POLITICA ANTE UNA FALLA (decidida con el usuario, 13/9/2026)
 from html import escape
 from typing import NamedTuple
 
-from src.utils.estado_pipeline import resumen_huecos
+from src.utils.estado_pipeline import (
+    resumen_huecos, resumen_derivadas_opciones, CLAVE_DERIVADAS_OPCIONES,
+)
 
 # Resultados de un paso (tambien los valores validos de rutina_corridas.resultado)
 OK = "OK"
@@ -341,16 +343,24 @@ def lineas_pendientes(pend, max_items=50):
 
 
 def lineas_huecos(huecos_por_tabla):
-    """Detalle de los huecos de precios_diarios y un conteo de las demas tablas."""
+    """Detalle de los huecos de precios_diarios y un conteo de las demas tablas.
+    Las derivadas de opciones van en un bloque propio: su unidad es la rueda
+    entera (con el crudo y sin derivar), no el ticker."""
     con = {t: h for t, h in (huecos_por_tabla or {}).items() if h and h.get("n")}
-    if not con:
-        return []
-    base = "precios_diarios" if "precios_diarios" in con else sorted(con)[0]
-    out = [f"Huecos en el medio de {base} ({con[base]['n']}), se avisa y no frena:"]
-    out += ["  " + x for x in resumen_huecos(con[base])]
-    otras = [f"{t} ({h['n']})" for t, h in sorted(con.items()) if t != base]
-    if otras:
-        out.append("  Tambien en: " + ", ".join(otras))
+    opc = con.pop(CLAVE_DERIVADAS_OPCIONES, None)
+    out = []
+    if con:
+        base = "precios_diarios" if "precios_diarios" in con else sorted(con)[0]
+        out.append(f"Huecos en el medio de {base} ({con[base]['n']}), se avisa y no frena:")
+        out += ["  " + x for x in resumen_huecos(con[base])]
+        otras = [f"{t} ({h['n']})" for t, h in sorted(con.items()) if t != base]
+        if otras:
+            out.append("  Tambien en: " + ", ".join(otras))
+    if opc:
+        ruedas = "rueda" if opc["n"] == 1 else "ruedas"
+        out.append(f"Derivadas de opciones sin calcular ({opc['n']} {ruedas} con crudo), "
+                   f"se avisa y no frena:")
+        out += ["  " + x for x in resumen_derivadas_opciones(opc)]
     return out
 
 
