@@ -548,18 +548,31 @@ DATABASE_URL=Railway sin importar el shell env. Opciones para forzar local:
   pendientes por `MAX(fecha)`: con el 23/9 cargado el ticker "estaba al dia" y el 22/9
   quedo vacio casi 3 meses. El hueco del 2026-08-28 (157 tickers) probablemente salio
   igual. Misma familia que `scan_fecha` y `features_sector`: mirar el maximo nunca falla.
-- Quien lo ve: `chequeo_rutina.py` (huecos en el medio; avisa, no frena). El recovery NO
-  lo evita ni lo reintenta. Relleno manual: docs/checklist_recovery_manual.md, CASO E.
+- Quien lo ve: `chequeo_rutina.py` (huecos en el medio de las ultimas 252 ruedas; avisa,
+  no frena) y, desde el 16/12/2026, el propio recovery (ver abajo). Lo que el recovery no
+  rellena se hace a mano: docs/checklist_recovery_manual.md, CASO E.
 - 22/9 RELLENADO el 16/12/2026: 139 filas, vecinas identicas a la DB; SCCO llevado a la
   escala de sus vecinas (x1,0100, ver "Splits"); WBD irrecuperable (deslistado e inactivo,
   el detector no lo cuenta). Derivadas recalculadas en el orden del CASO E. Registrado en
   `ft_cambios` (`relleno_hueco_20260922`, DATOS, no corta, efectiva 2026-12-16).
-- **ARREGLO A MEDIAS**: `src/utils/recovery_huecos.py` (puro, 6 tests) tiene la logica:
-  huecos de las ultimas 10 ruedas, pedir desde una rueda ANTES del hueco, detectar la
-  descarga incompleta, rellenar un hueco solo si las vecinas coinciden con la DB (0,01%)
-  y la cola nueva siempre. **NO esta conectado a `scripts/recovery_incremental.py`**:
-  hasta entonces el Paso 1 puede volver a dejar un hueco asi. Los pasos de la
-  integracion estan en el docstring del modulo.
+- **ARREGLADO el 16/12/2026: el recovery reintenta los huecos de las ultimas 10 ruedas.**
+  En cada ciclo `recovery_incremental.py` suma a los pendientes por `MAX(fecha)` los
+  tickers con una rueda faltante en el medio de esa ventana, la pide desde una rueda
+  ANTES y escribe SOLO las ruedas que la DB no tiene: la cola siempre, el hueco solo si
+  las vecinas ya cargadas coinciden con la descarga (0,01% en OHLC). **Nunca reescribe
+  una rueda existente** (antes hacia upsert de todo lo bajado; con start = MAX+1 no
+  habia diferencia). Cada hueco se pide como mucho 2 veces por corrida y uno que Yahoo
+  no tiene no dispara la pausa de 300 s. Log: `[INCOMPLETO]` = la descarga no trajo todo
+  lo pedido (lo del 24/9), `[ESCALA]` = vecinas en otra escala, hueco NO rellenado. Los
+  que quedan van al resumen final (`HUECOS SIN RELLENAR`) y a la clave NUEVA
+  `huecos_precios` del `--resumen-json`; `rutina.py` no la lee y el codigo de salida no
+  cambia por un hueco. Si rellena, recalcula indicadores y z-scores desde el mas viejo
+  e imprime lo que queda a mano (`compute_opciones_derivadas.py --desde`,
+  `ft_compute_equity.py --rebuild`); el Paso 2 cubre features de las ultimas 10 ruedas.
+  Logica pura en `src/utils/recovery_huecos.py`; tests en `test_recovery_huecos.py` y
+  `test_recovery_incremental.py` (incluye el caso del 24/9 de punta a punta). Los
+  futuros siguen solo por `MAX(fecha)`. Un hueco mas viejo que 10 ruedas, uno en otra
+  escala o una barra que Yahoo no tiene siguen siendo el CASO E manual.
 
 ### Opciones snapshot -- irrecuperabilidad
 - yfinance/Yahoo solo expone la chain VIGENTE. Una vez abre el mercado del dia
@@ -1207,7 +1220,7 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 
 | Script | Para que |
 |--------|----------|
-| `scripts/manual/recovery_incremental.bat` | Recovery incremental local (precios + futuros) |
+| `scripts/manual/recovery_incremental.bat` | Recovery incremental local (precios + futuros). Desde el 16/12/2026 reintenta ademas los huecos en el medio de las ultimas 10 ruedas de precios_diarios y nunca reescribe una rueda existente (ver patrones criticos, "Recovery (Paso 1)") |
 | `scripts/manual/status_local.bat` / `status.bat` | Status DB local / Railway |
 | `scripts/manual/poblar_opciones_yq.bat` | Carga manual opciones US via yahooquery (UNA pasada) |
 | `scripts/manual/recover_opciones_tickers.py` | Recovery quirurgico de tickers especificos |
@@ -1230,7 +1243,7 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 | `scripts/manual/chequeo_rutina.py` | Guard de coherencia de la rutina diaria (LOCAL). Distingue ANTIGUEDAD (todo viejo pero alineado = la convencion del proyecto, NO frena) de MEZCLA (tablas con fechas distintas entre si = decisiones con datos cruzados, SI frena). Reporta que .bat arregla cada tabla y aparte el caso IRRECUPERABLE (falta el crudo de opciones). Lo corre `ft_run_diario.bat` despues del paso [0b] y ANTES del primer bot; `set FT_IGNORAR_FRESCURA=1` lo saltea. Motor puro: `src/utils/estado_pipeline.py`. Informa ademas los HUECOS en el medio de la serie (ultimas 252 ruedas de precios/indicadores/features; avisa, no frena; excepciones verificadas en `HUECOS_CONOCIDOS`; `--solo-huecos`), las ruedas del crudo de opciones SIN DERIVAR en el medio (las 5 tablas derivadas contra `opciones_snapshot`, toda la historia; da el `--desde` que las rellena; 16/12/2026) y la ultima corrida de cada paso (`rutina_corridas`) |
 | `src/utils/contexto_sectorial.py` | Modulo PURO (stdlib) con los sectores que quedan SIN features sectoriales (Real Estate n=3, Utilities n=1) y la marca "Sin contexto sectorial". FUENTE UNICA: la importan el productor (`sector_features` arma su WHERE desde la constante), `feature_calculator` (las 11 columnas), el scanner, Telegram y el MCP. La marca se DERIVA del sector en cada lectura -- sin columna nueva y retroactiva sobre toda la historia de `alertas_scanner` |
 | `src/utils/estado_pipeline.py` | Modulo PURO del diagnostico de la rutina (sin DB ni Streamlit). Registro de tablas -> etiqueta / si es INSUMO de decisiones / que .bat la arregla, mas `diagnosticar()` y `resumen()`. FUENTE UNICA: lo comparten chequeo_rutina.py y la banda de estado del dashboard, para que no haya dos definiciones de "estan alineados los datos". **`Tabla.columna` es SIEMPRE la fecha de DATOS**; el reloj de corrida va aparte en `columna_registro` y se informa pero NO entra en el diagnostico (ver patrones criticos: incidente 2/9/2026) |
-| `src/utils/recovery_huecos.py` | Modulo PURO (16/12/2026, **SIN CONECTAR**): logica para que `recovery_incremental` no deje huecos en el medio de precios_diarios (incidente 24/9). `ultimas_ruedas` / `huecos_recientes` (ultimas 10 ruedas, respeta `HUECOS_CONOCIDOS`) / `rango_descarga` (una rueda antes del primer hueco) / `evaluar_descarga` (nuevas, faltan, vecinas) / `comparar_vecinas` (tolerancia 0,01%: si no coinciden cambio la escala y el hueco NO se rellena) / `a_insertar` (la cola entra siempre, los huecos solo con vecinas OK; nunca reescribe una rueda). Los pasos para conectarlo estan en su docstring. Ver patrones criticos, "Recovery (Paso 1)" |
+| `src/utils/recovery_huecos.py` | Modulo PURO (16/12/2026, lo usa `recovery_incremental.py`): logica para que el Paso 1 no deje huecos en el medio de precios_diarios (incidente 24/9). `planificar_ticker` (que escribir de UNA descarga) y `huecos_a_reintentar` (tope de 2 intentos por hueco, exclusion por escala) juntan las de abajo. `ultimas_ruedas` / `huecos_recientes` (ultimas 10 ruedas, respeta `HUECOS_CONOCIDOS`) / `rango_descarga` (una rueda antes del primer hueco) / `evaluar_descarga` (nuevas, faltan, vecinas) / `comparar_vecinas` (tolerancia 0,01%: si no coinciden cambio la escala y el hueco NO se rellena) / `a_insertar` (la cola entra siempre, los huecos solo con vecinas OK; nunca reescribe una rueda). Ver patrones criticos, "Recovery (Paso 1)" |
 | `src/indicators/estructura.py` / `src/indicators/velas.py` | Modulos PUROS (numpy+pandas) de estructura de mercado con swings CONFIRMADOS (el swing existe N barras despues de su barra; sin swings provisionales) y patrones de vela con definicion clasica y contexto. INVARIANTES por test: la fila de una fecha no cambia con barras nuevas. Reemplazo en paralelo de market_structure.py (historia con futuro) y de los patrones de precio_accion.py. Sirven para diario y semanal (`tope_dias`). Los usa ya el semanal de mtf_context y del dashboard. Ver docs/estructura_velas.md |
 | `scripts/compute_estructura_velas.py` | Escribe `features_estructura` + `features_velas` (LOCAL). Calcula sobre la historia completa de cada ticker (segundos) y persiste desde la primera rueda que falta, con 10 de solape; ticker sin filas se escribe entero. `--crear --completo` (carga inicial) / `--tickers` / `--dry-run` / `--status`. Paso 2c de cron_diario (no frena si falla); `splits.py corregir` lo corre con `--completo` |
 | `scripts/ml/entrenar_ml_v3.py` | Fase 3a de la Tarea 23: entrena y valida el modelo v3 sobre `features_estructura` con la particion y compuertas PRE-REGISTRADAS (doc sec. 9.5). Walk-forward purgado de 6 folds en el 80% de desarrollo, dos brazos (53 vs 29 features), lockbox del 20% final que solo se abre si pasa la compuerta 1. `--solo-wf` / `--dry-run` / `--estructura vieja` (control de diagnostico). RESULTADO: no pasa, no hay v3, lockbox sin abrir |
@@ -1609,6 +1622,8 @@ docs/checklist_recovery_manual.md, CASO E.
 ```
 1. status.bat               (ver Railway: que dias faltan)
 2. recovery_incremental.bat (LOCAL: bajar precios faltantes via yfinance/yahooquery)
+   -> reintenta los huecos en el medio de las ultimas 10 ruedas (16/12/2026; ver
+      "Recovery (Paso 1)" en patrones criticos). Mas viejos: CASO E a mano.
    -> incluye z-scores de acciones automaticamente al final (target=local):
       backfill_zscore_tickers desde MAX(fecha) de ticker_zscore_diario. Ya NO es
       paso manual. (28/5/2026; antes era el paso 6 de abajo.)

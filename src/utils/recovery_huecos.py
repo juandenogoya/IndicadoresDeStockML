@@ -19,25 +19,17 @@ Que resuelve este modulo:
       dividendo en acciones -> el hueco NO se rellena, se informa).
     - a_insertar: la cola (> MAX) entra siempre, como hoy; los huecos solo si
       las vecinas coinciden. Nunca se reescribe una rueda que ya esta.
+    - planificar_ticker: junta las tres anteriores para UNA descarga.
+    - huecos_a_reintentar: tope de intentos por hueco y exclusion por escala.
 
-PENDIENTE (16/12/2026): integrarlo en scripts/recovery_incremental.py, que hoy
-NO lo usa (el Paso 1 todavia puede dejar un hueco como el del 22/9). Pasos:
-    1. get_huecos_precios(engine, target): fechas de los activos en
-       ultimas_ruedas(target, 10) + MIN(fecha) por ticker como `inicios` ->
-       huecos_recientes. Devolver tambien el MAX por ticker.
-    2. agrupar_por_rango(pendientes, target, huecos=None, max_huecos=None) con
-       rango_descarga (la llamada de futuros no cambia).
-    3. procesar_ticker: leer de la DB las ruedas del rango; evaluar_descarga;
-       comparar_vecinas solo si hay huecos; upsert SOLO de
-       a_insertar()["insertar"]; log [INCOMPLETO] / [ESCALA].
-    4. recover_precios: union pendientes + huecos por ciclo; un ticker rechazado
-       por escala sale de los reintentos; maximo 2 intentos por hueco y corrida;
-       la pausa de 300 s ("ciclo sin exitos") solo si habia pendientes por MAX.
-    5. main: z-scores desde min(MAX de zscore, primer hueco rellenado); resumen
-       final y --resumen-json con una clave NUEVA "huecos_precios" (rutina.py no
-       la lee; el codigo de salida no cambia).
-    6. Probar con --dry-run contra la DB local y actualizar CLAUDE.md ("Recovery
-       (Paso 1)") y el CASO E de docs/checklist_recovery_manual.md.
+Donde se usa (conectado el 16/12/2026): scripts/recovery_incremental.py, el
+Paso 1 de la rutina. En cada ciclo suma a los pendientes por MAX(fecha) los
+tickers con huecos en las ultimas RUEDAS_VENTANA_RECOVERY ruedas, pide desde
+una rueda antes del hueco y escribe SOLO lo que `planificar_ticker` aprueba.
+Cada hueco se intenta como mucho MAX_INTENTOS_HUECO veces por corrida; un
+ticker con vecinas en otra escala sale de los reintentos y se informa (relleno
+a mano: docs/checklist_recovery_manual.md, CASO E). Los huecos que quedan van
+al resumen final y a la clave "huecos_precios" del --resumen-json.
 """
 
 from datetime import date, timedelta
@@ -49,6 +41,7 @@ from src.utils.trading_calendar import is_trading_day, prev_trading_day
 RUEDAS_VENTANA_RECOVERY = 10   # alineado con el solape del Paso 2
 TOL_VECINAS = 1e-4             # 0,01% relativo en OHLC
 DIAS_TICKER_NUEVO = 400        # comportamiento previo para tickers sin filas
+MAX_INTENTOS_HUECO = 2         # por hueco y por corrida del recovery
 
 
 def ultimas_ruedas(hasta: date, n: int = RUEDAS_VENTANA_RECOVERY) -> list:
@@ -102,8 +95,12 @@ def comparar_vecinas(desc: dict, db: dict, tol: float = TOL_VECINAS):
     peor = 0.0
     for d in comunes:
         for a, b in zip(db[d], desc[d]):
-            if a:
-                peor = max(peor, abs(float(b) - float(a)) / abs(float(a)))
+            if not a:
+                continue
+            if b is None or float(b) != float(b):   # NaN: no se puede validar
+                peor = float("inf")
+                continue
+            peor = max(peor, abs(float(b) - float(a)) / abs(float(a)))
     return (bool(comunes) and peor <= tol), peor, len(comunes)
 
 
@@ -114,6 +111,49 @@ def a_insertar(nuevas, max_fecha: Optional[date], vecinas_ok: bool) -> dict:
     return {"insertar": sorted(cola + (huecos if vecinas_ok else [])),
             "huecos_rellenados": huecos if vecinas_ok else [],
             "huecos_rechazados": [] if vecinas_ok else huecos}
+
+
+def planificar_ticker(desc: dict, db: dict, max_fecha: Optional[date],
+                      start: date, end: date, tol: float = TOL_VECINAS) -> dict:
+    """Que escribir de UNA descarga. desc/db: {fecha: (open, high, low, close)}
+    (db = lo que la DB ya tiene en [start, end]).
+
+    Devuelve insertar (fechas a escribir, ninguna ya presente), faltan (ruedas
+    pedidas que no vinieron ni estan), huecos_rellenados / huecos_rechazados,
+    motivo del rechazo ("escala": las vecinas difieren mas que tol; "sin_vecinas":
+    la descarga no trajo ninguna rueda ya cargada para comparar), peor diferencia
+    relativa y cuantas vecinas se compararon. Las vecinas solo se exigen si hay
+    un hueco que rellenar: la cola normal (start = MAX + 1) no tiene ninguna.
+    """
+    ev = evaluar_descarga(desc.keys(), db.keys(), start, end)
+    hay_hueco = any(max_fecha is not None and d < max_fecha for d in ev["nuevas"])
+    if hay_hueco:
+        ok, peor, n = comparar_vecinas(desc, db, tol)
+    else:
+        ok, peor, n = True, 0.0, 0
+    sel = a_insertar(ev["nuevas"], max_fecha, ok)
+    motivo = None
+    if sel["huecos_rechazados"]:
+        motivo = "escala" if n else "sin_vecinas"
+    return {"insertar": sel["insertar"], "faltan": ev["faltan"],
+            "huecos_rellenados": sel["huecos_rellenados"],
+            "huecos_rechazados": sel["huecos_rechazados"],
+            "motivo": motivo, "peor": peor, "n_vecinas": n}
+
+
+def huecos_a_reintentar(huecos: dict, intentos: dict, excluidos,
+                        max_intentos: int = MAX_INTENTOS_HUECO) -> dict:
+    """Filtra {ticker: [huecos]} a lo que todavia vale la pena pedir en esta
+    corrida: saca los tickers excluidos (vecinas en otra escala) y los huecos
+    que ya se pidieron max_intentos veces (intentos: {(ticker, fecha): n})."""
+    out = {}
+    for t, fs in huecos.items():
+        if t in excluidos:
+            continue
+        pend = sorted(d for d in fs if intentos.get((t, d), 0) < max_intentos)
+        if pend:
+            out[t] = pend
+    return out
 
 
 def _ruedas_entre(start: date, end: date) -> list:

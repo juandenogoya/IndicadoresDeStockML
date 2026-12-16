@@ -213,20 +213,38 @@ Las alertas dependen de: `precios_diarios` + `features_precio_accion` +
 ## CASO E: hueco en el MEDIO de la serie (una rueda faltante entre dos cargadas)
 
 **Sintoma**: `chequeo_rutina.py` (o el final del Paso 1) informa "Huecos en el medio
-de la serie". `status_local.bat` y el recovery NO lo ven: miran `MAX(fecha)`, y la
-rueda siguiente ya se cargo. Asi quedo 2026-08-28 sin precio para 157 de 200 tickers
-durante dos semanas, y 2026-09-22 para 140 durante casi tres meses.
+de la serie", o el resumen final del recovery dice `HUECOS SIN RELLENAR`.
+`status_local.bat` no lo ve: mira `MAX(fecha)`, y la rueda siguiente ya se cargo. Asi
+quedo 2026-08-28 sin precio para 157 de 200 tickers durante dos semanas, y 2026-09-22
+para 140 durante casi tres meses.
 
 **Como pasa** (hallado el 16/12/2026 en `logs/rutina/20260924_1625/02_paso1.log`): el
 Paso 1 pide un rango de ruedas y yahooquery a veces devuelve solo la ultima, sin error.
 El 24/9 pidio el 22 y el 23/9 y para 140 tickers vino solo el 23; el recovery lo dio por
-bueno porque solo mira `MAX(fecha)`. El arreglo (`src/utils/recovery_huecos.py`) esta
-escrito y probado pero **todavia no esta conectado** al recovery: hasta entonces, el
-relleno es este manual.
+bueno porque solo mira `MAX(fecha)`.
 
-El detector avisa y no frena: todavia no hay herramienta que rellene sola. Relleno
-manual aplicado el 12/9/2026 (2026-08-28, unos 5 minutos de maquina) y el 16/12/2026
-(2026-09-22):
+**Desde el 16/12/2026 el recovery reintenta solo los huecos de las ultimas 10 ruedas**
+(`recovery_incremental.py`, el Paso 1; logica en `src/utils/recovery_huecos.py`). En cada
+ciclo suma a los pendientes por `MAX(fecha)` los tickers con una rueda faltante en el
+medio de esa ventana, la pide desde una rueda ANTES y escribe solo las ruedas que la DB
+no tiene: la cola siempre, el hueco solo si las vecinas ya cargadas coinciden con la
+descarga (0,01% en OHLC). Cada hueco se pide como mucho 2 veces por corrida; un hueco que
+Yahoo no tiene no dispara la pausa de 5 minutos. En el log: `[INCOMPLETO]` = la descarga
+no trajo todas las ruedas pedidas (lo del 24/9), `[ESCALA]` = las vecinas no coinciden y
+el hueco NO se relleno. Lo que queda sin rellenar va al resumen final (`HUECOS SIN
+RELLENAR`) y a la clave `huecos_precios` del `--resumen-json`; el codigo de salida no
+cambia por un hueco (rutina.py no lee esa clave). Si relleno alguno, el recovery ya
+recalcula indicadores y z-scores desde el mas viejo, el Paso 2 rehace features,
+estructura/velas y features sectoriales de las ultimas 10 ruedas, y el resumen final
+imprime lo que queda a mano: `compute_opciones_derivadas.py --desde <rueda>` y
+`ft_compute_equity.py --rebuild`, por si esa rueda ya tenia derivadas.
+
+Queda para el relleno MANUAL de abajo lo que el recovery no puede: un hueco mas viejo
+que 10 ruedas, uno con las vecinas en otra escala (`[ESCALA]`: split o dividendo en
+acciones, como SCCO) o una barra que Yahoo no tiene (despues de 2 intentos; si se
+verifica, va a `HUECOS_CONOCIDOS`). El detector de `chequeo_rutina.py` (252 ruedas)
+avisa y no frena. Relleno manual aplicado el 12/9/2026 (2026-08-28, unos 5 minutos de
+maquina) y el 16/12/2026 (2026-09-22), antes de que el recovery lo hiciera solo:
 
 1. Bajar la rueda faltante y sus vecinas con `yahooquery_loader.download_batch` (con
    el lock de yfinance) y **validar que las vecinas coincidan con la DB** antes de

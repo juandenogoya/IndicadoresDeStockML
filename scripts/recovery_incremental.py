@@ -6,11 +6,21 @@ Resuelve el problema del script ciego de cron_diario --step precios, que reporta
 "199/199 OK" aunque yfinance devuelva datos parciales. Este script:
 
   1. Detecta qué tickers tienen MAX(fecha) < ultimo dia habil
-  2. Agrupa por rango de fechas faltantes
+     + (16/12/2026) los que tienen HUECOS en el medio de las ultimas 10 ruedas
+  2. Agrupa por rango de fechas faltantes (con hueco: desde una rueda ANTES)
   3. Descarga SOLO los pendientes, en batches chicos (default 3)
-  4. Verifica explicitamente que cada upsert quedó persistido
+  4. Escribe solo ruedas que NO estan en la DB; un hueco solo si las ruedas
+     vecinas que ya estaban coinciden con la descarga (src/utils/recovery_huecos)
   5. Repite hasta completar o agotar reintentos
-  6. Reporta tickers que NO se pudieron completar (no oculta fallos)
+  6. Reporta tickers que NO se pudieron completar y huecos que quedan (no oculta fallos)
+
+Huecos (incidente 24/9/2026): pedir [22/9, 23/9] no garantiza las dos ruedas.
+Ese dia yahooquery trajo solo el 23/9 para 140 tickers y el recovery, que miraba
+solo MAX(fecha), lo dio por bueno. Ahora la rueda que no vino se ve como hueco en
+el ciclo siguiente y se pide de nuevo (maximo 2 veces por corrida). Si las vecinas
+difieren (split, dividendo en acciones) el hueco NO se rellena: se informa en el
+resumen final y en `huecos_precios` del --resumen-json (relleno a mano: CASO E de
+docs/checklist_recovery_manual.md). Los futuros siguen solo por MAX(fecha).
 
 Uso:
     python scripts/recovery_incremental.py                       # local, yfinance
@@ -153,6 +163,53 @@ def get_pendientes_precios(engine, target_date: date) -> dict:
     return pendientes
 
 
+def get_huecos_precios(engine, target_date: date):
+    """
+    Huecos en el MEDIO de la serie de los activos, en las ultimas
+    RUEDAS_VENTANA_RECOVERY ruedas NYSE hasta target_date (respeta
+    HUECOS_CONOCIDOS). Un ticker que nacio adentro de la ventana no tiene huecos
+    antes de nacer (se le pasa su primera fecha como `inicios`).
+
+    Retorna ({ticker: [ruedas faltantes]}, {ticker: max_fecha}) -- el MAX de
+    cada ticker con hueco, para armar su rango de descarga.
+    """
+    import pandas as pd
+    from sqlalchemy import text
+    from src.utils.recovery_huecos import ultimas_ruedas, huecos_recientes
+
+    ruedas = ultimas_ruedas(target_date)
+    with engine.connect() as c:
+        df = pd.read_sql(text("""
+            SELECT p.ticker, p.fecha
+            FROM precios_diarios p
+            JOIN activos a ON a.ticker = p.ticker AND a.activo = TRUE
+            WHERE p.fecha BETWEEN :desde AND :hasta
+        """), c, params={"desde": ruedas[0], "hasta": ruedas[-1]})
+        ext = pd.read_sql(text("""
+            SELECT p.ticker, MIN(p.fecha) AS ini, MAX(p.fecha) AS fin
+            FROM precios_diarios p
+            JOIN activos a ON a.ticker = p.ticker AND a.activo = TRUE
+            GROUP BY p.ticker
+        """), c)
+
+    fechas = {}
+    for t, f in zip(df["ticker"], df["fecha"]):
+        fechas.setdefault(t, set()).add(_a_date(f))
+    inicios = {t: _a_date(f) for t, f in zip(ext["ticker"], ext["ini"])}
+    maximos = {t: _a_date(f) for t, f in zip(ext["ticker"], ext["fin"])}
+    huecos = huecos_recientes(fechas, ruedas, inicios=inicios)
+    return huecos, {t: maximos.get(t) for t in huecos}
+
+
+def _a_date(f):
+    """date / datetime / Timestamp -> date (None queda None)."""
+    if f is None:
+        return None
+    if hasattr(f, "date") and callable(f.date):
+        return f.date()
+    return f
+
+
 def get_pendientes_futuros(engine, target_date: date) -> dict:
     """
     Idem para futuros: {symbol: max_fecha} para los que MAX(fecha) < target_date.
@@ -175,22 +232,24 @@ def get_pendientes_futuros(engine, target_date: date) -> dict:
     return pendientes
 
 
-def agrupar_por_rango(pendientes: dict, target_date: date) -> dict:
+def agrupar_por_rango(pendientes: dict, target_date: date,
+                      huecos: Optional[dict] = None) -> dict:
     """
     Agrupa tickers por rango (start, end) de fechas a descargar.
+    pendientes: {ticker: max_fecha}. Sin hueco: desde MAX+1 (o ~400 dias si el
+    ticker no tiene filas), como siempre. Con hueco ({ticker: [fechas]}): desde
+    la rueda ANTERIOR al primer hueco, para traer vecinas con que validar.
+    Los futuros no pasan huecos: su comportamiento no cambia.
     Retorna {(start, end): [tickers]}.
     """
+    from src.utils.recovery_huecos import rango_descarga
+    huecos = huecos or {}
     grupos = {}
     for ticker, max_fecha in pendientes.items():
-        if max_fecha is None:
-            start = target_date - timedelta(days=400)   # 1 anio approx
-        else:
-            start = max_fecha + timedelta(days=1)
-        end = target_date
-        if start > end:
+        rango = rango_descarga(max_fecha, huecos.get(ticker), target_date)
+        if rango is None:
             continue
-        key = (start, end)
-        grupos.setdefault(key, []).append(ticker)
+        grupos.setdefault(rango, []).append(ticker)
     return grupos
 
 
@@ -304,17 +363,57 @@ def df_yf_a_df_db(df_yf, ticker: str):
     return out.dropna(subset=["close"])
 
 
-def procesar_ticker(ticker: str, df_yf, engine, recalc_indicadores: bool) -> bool:
-    """
-    Upsert OHLCV + (opcional) recalculo de indicadores tecnicos.
-    Retorna True si quedo persistido OK.
-    """
-    df_db = df_yf_a_df_db(df_yf, ticker)
-    if df_db.empty:
-        return False
+def leer_ohlc_rango(engine, ticker: str, start: date, end: date) -> dict:
+    """{fecha: (open, high, low, close)} que la DB YA tiene del ticker en [start, end]."""
+    from sqlalchemy import text
+    with engine.connect() as c:
+        rows = c.execute(text("""
+            SELECT fecha, open, high, low, close FROM precios_diarios
+            WHERE ticker = :t AND fecha BETWEEN :s AND :e
+        """), {"t": ticker, "s": start, "e": end}).fetchall()
+    return {_a_date(r[0]): (r[1], r[2], r[3], r[4]) for r in rows}
 
+
+def _guardar_precios(df_db):
     from src.data.database import upsert_precios
     upsert_precios(df_db)
+
+
+def procesar_ticker(ticker: str, df_yf, engine, recalc_indicadores: bool,
+                    max_fecha: Optional[date] = None, rango=None) -> dict:
+    """
+    Escribe SOLO las ruedas de la descarga que la DB no tiene, segun
+    recovery_huecos.planificar_ticker: la cola (> MAX) siempre; un hueco (< MAX)
+    solo si las vecinas ya cargadas coinciden con la descarga. Nunca reescribe una
+    rueda existente. Despues (opcional) recalcula los indicadores del ticker.
+
+    max_fecha: MAX(fecha) del ticker en la DB antes de la descarga.
+    rango: (start, end) pedido; sin el, el de las fechas descargadas.
+    Retorna el plan + "insertadas" (filas escritas) y "descargadas".
+    """
+    from src.utils.recovery_huecos import planificar_ticker
+
+    res = {"insertadas": 0, "descargadas": 0, "insertar": [], "faltan": [],
+           "huecos_rellenados": [], "huecos_rechazados": [], "motivo": None,
+           "peor": 0.0, "n_vecinas": 0}
+    df_db = df_yf_a_df_db(df_yf, ticker)
+    if df_db.empty:
+        return res
+
+    fechas = df_db["fecha"].dt.date
+    start, end = rango if rango else (min(fechas), max(fechas))
+    desc = {f: (o, h, l, c) for f, o, h, l, c in zip(
+        fechas, df_db["open"], df_db["high"], df_db["low"], df_db["close"])}
+    plan = planificar_ticker(desc, leer_ohlc_rango(engine, ticker, start, end),
+                             max_fecha, start, end)
+    res.update(plan)
+    res["descargadas"] = len(df_db)
+
+    a_escribir = df_db[fechas.isin(set(plan["insertar"]))]
+    if a_escribir.empty:
+        return res
+    _guardar_precios(a_escribir)
+    res["insertadas"] = len(a_escribir)
 
     if recalc_indicadores:
         try:
@@ -326,7 +425,28 @@ def procesar_ticker(ticker: str, df_yf, engine, recalc_indicadores: bool) -> boo
         except Exception as e:
             log(f"    [WARN] indicadores {ticker}: {str(e)[:80]}")
 
-    return True
+    return res
+
+
+def _log_resultado(t: str, r: dict):
+    """Una linea por ticker con lo que paso. Las marcas [INCOMPLETO] y [ESCALA]
+    son las que importan: la descarga no trajo todo lo pedido, o un hueco no se
+    relleno porque las vecinas estan en otra escala."""
+    fmt = lambda fs: ", ".join(str(d) for d in fs)
+    if r["insertadas"]:
+        extra = f"  huecos rellenados: {fmt(r['huecos_rellenados'])}" if r["huecos_rellenados"] else ""
+        log(f"  [OK]   {t}  (filas nuevas={r['insertadas']} de {r['descargadas']}){extra}")
+    elif not r["huecos_rechazados"]:
+        log(f"  [SIN-NUEVAS] {t}  (filas={r['descargadas']}, todas ya estaban en la DB)")
+    if r["huecos_rechazados"]:
+        if r["motivo"] == "escala":
+            log(f"  [ESCALA] {t}  hueco {fmt(r['huecos_rechazados'])} NO rellenado: las vecinas "
+                f"difieren {r['peor']:.4%} de la DB (split o dividendo en acciones?) -> CASO E")
+        else:
+            log(f"  [SIN-VECINAS] {t}  hueco {fmt(r['huecos_rechazados'])} NO rellenado: la "
+                f"descarga no trajo ninguna rueda ya cargada para validar la escala")
+    if r["faltan"]:
+        log(f"  [INCOMPLETO] {t}  el engine no trajo: {fmt(r['faltan'])}")
 
 
 def procesar_futuro(symbol: str, df_yf, engine) -> bool:
@@ -366,35 +486,77 @@ def procesar_futuro(symbol: str, df_yf, engine) -> bool:
 
 # ── Orchestracion por seccion ────────────────────────────────────────────────
 
-def recover_precios(engine, target_date: date, args, downloader) -> dict:
+def recover_precios(engine, target_date: date, args, downloader):
     """
-    Loop incremental para precios_diarios. Retorna {ticker: max_fecha} de los que
-    no se pudieron completar.
+    Loop incremental para precios_diarios.
     downloader: funcion (tickers, start, end) -> {ticker: DataFrame}.
                 Retornada por get_downloader(args.engine).
+
+    Cada ciclo pide los pendientes por MAX(fecha) MAS los tickers con huecos en
+    las ultimas ruedas (get_huecos_precios). Un hueco se pide como mucho
+    MAX_INTENTOS_HUECO veces por corrida; un ticker cuyo hueco se rechazo por
+    escala sale de los reintentos.
+
+    Retorna (pendientes, informe):
+      pendientes = {ticker: max_fecha} que siguen con MAX(fecha) < target_date
+                   (lo que lee rutina.py: no cambia);
+      informe    = {"rellenados": {t: [fechas]}, "rechazados": {t: {"fechas",
+                   "motivo", "peor"}}, "restantes": {t: [fechas]}} -- restantes
+                   = huecos que siguen en la DB al terminar.
     """
+    from src.utils.recovery_huecos import (huecos_a_reintentar, RUEDAS_VENTANA_RECOVERY,
+                                           MAX_INTENTOS_HUECO)
+
     log(SEP)
     log(f"PRECIOS DIARIOS  --  target_date = {target_date}")
     log(SEP)
 
+    informe = {"rellenados": {}, "rechazados": {}, "restantes": {}}
+    intentos = {}          # (ticker, fecha) -> veces pedido en esta corrida
+    excluidos = set()      # tickers con el hueco rechazado por escala
+
     for cycle in range(1, args.max_cycles + 1):
         pendientes = get_pendientes_precios(engine, target_date)
+        huecos_db, max_huecos = get_huecos_precios(engine, target_date)
+        huecos = huecos_a_reintentar(huecos_db, intentos, excluidos)
+        n_pares = sum(len(fs) for fs in huecos_db.values())
         log("")
-        log(f"--- Ciclo {cycle}/{args.max_cycles} ---  Pendientes: {len(pendientes)}")
-
-        if not pendientes:
-            log("OK -- no quedan pendientes en precios.")
-            return {}
+        log(f"--- Ciclo {cycle}/{args.max_cycles} ---  Pendientes: {len(pendientes)}  "
+            f"Huecos (ultimas {RUEDAS_VENTANA_RECOVERY} ruedas): {n_pares} en "
+            f"{len(huecos_db)} tickers ({len(huecos)} a pedir)")
 
         if args.dry_run:
-            log("DRY-RUN -- listado de pendientes:")
-            for t, mf in sorted(pendientes.items())[:50]:
-                log(f"  {t:<8s}  max={mf}")
-            if len(pendientes) > 50:
-                log(f"  ... y {len(pendientes) - 50} mas")
-            return pendientes
+            if pendientes:
+                log("DRY-RUN -- listado de pendientes:")
+                for t, mf in sorted(pendientes.items())[:50]:
+                    log(f"  {t:<8s}  max={mf}")
+                if len(pendientes) > 50:
+                    log(f"  ... y {len(pendientes) - 50} mas")
+            if huecos_db:
+                log("DRY-RUN -- huecos en el medio que se pedirian:")
+                for t, fs in sorted(huecos_db.items())[:50]:
+                    log(f"  {t:<8s}  faltan={', '.join(str(d) for d in fs)}  max={max_huecos.get(t)}")
+                if len(huecos_db) > 50:
+                    log(f"  ... y {len(huecos_db) - 50} mas")
+            else:
+                log(f"DRY-RUN -- sin huecos en las ultimas {RUEDAS_VENTANA_RECOVERY} ruedas: "
+                    "nada que rellenar.")
+            informe["restantes"] = huecos_db
+            return pendientes, informe
 
-        grupos = agrupar_por_rango(pendientes, target_date)
+        if not pendientes and not huecos:
+            if huecos_db:
+                log(f"OK -- no quedan pendientes; {len(huecos_db)} tickers con huecos sin "
+                    f"rellenar (ya pedidos {MAX_INTENTOS_HUECO} veces o rechazados por escala).")
+            else:
+                log("OK -- no quedan pendientes ni huecos en precios.")
+            break
+
+        # Lo que se pide: pendientes por MAX + tickers con hueco (con su MAX).
+        a_bajar = dict(pendientes)
+        for t in huecos:
+            a_bajar.setdefault(t, max_huecos.get(t))
+        grupos = agrupar_por_rango(a_bajar, target_date, huecos)
         ok_cycle, fail_cycle, vacios_cycle = 0, 0, 0
         rate_limited = False
 
@@ -411,17 +573,30 @@ def recover_precios(engine, target_date: date, args, downloader) -> dict:
                     break
 
                 for t in batch:
+                    for d in huecos.get(t, []):
+                        intentos[(t, d)] = intentos.get((t, d), 0) + 1
                     if t in res and not res[t].empty:
                         try:
-                            if procesar_ticker(t, res[t], engine, not args.skip_indicadores):
-                                ok_cycle += 1
-                                log(f"  [OK]   {t}  (filas={len(res[t])})")
-                            else:
-                                vacios_cycle += 1
-                                log(f"  [VACIO] {t} (df no upsertable)")
+                            r = procesar_ticker(t, res[t], engine, not args.skip_indicadores,
+                                                max_fecha=a_bajar[t], rango=(start, end))
                         except Exception as e:
                             fail_cycle += 1
                             log(f"  [FAIL] {t}: {str(e)[:80]}")
+                            continue
+                        if r["descargadas"] == 0:
+                            vacios_cycle += 1
+                            log(f"  [VACIO] {t} (df no upsertable)")
+                            continue
+                        _log_resultado(t, r)
+                        if r["insertadas"]:
+                            ok_cycle += 1
+                        if r["huecos_rellenados"]:
+                            informe["rellenados"].setdefault(t, []).extend(r["huecos_rellenados"])
+                        if r["huecos_rechazados"]:
+                            informe["rechazados"][t] = {"fechas": r["huecos_rechazados"],
+                                                        "motivo": r["motivo"], "peor": r["peor"]}
+                            if r["motivo"] == "escala":
+                                excluidos.add(t)
                     else:
                         vacios_cycle += 1
                         log(f"  [---]  {t} (sin datos del engine)")
@@ -437,12 +612,19 @@ def recover_precios(engine, target_date: date, args, downloader) -> dict:
             log(f"Durmiendo {PAUSE_AFTER_RATELIMIT_S}s antes de proximo ciclo...")
             time.sleep(PAUSE_AFTER_RATELIMIT_S)
         elif ok_cycle == 0 and len(pendientes) > 0:
-            # Salvaguardia: ningun ticker se actualizo. Sospechoso de rate limit silencioso.
+            # Salvaguardia: ningun ticker se actualizo. Sospechoso de rate limit
+            # silencioso. Solo si habia pendientes por MAX: un hueco que Yahoo no
+            # tiene no justifica 5 minutos de espera.
             log(f"Ciclo sin exitos. Pausa {PAUSE_AFTER_RATELIMIT_S}s antes de reintentar...")
             time.sleep(PAUSE_AFTER_RATELIMIT_S)
 
     pendientes_final = get_pendientes_precios(engine, target_date)
-    return pendientes_final
+    informe["restantes"], _ = get_huecos_precios(engine, target_date)
+    # Un rechazo que despues se relleno (p. ej. sin vecinas y al ciclo siguiente
+    # si) ya no es noticia: queda solo lo que sigue faltando.
+    informe["rechazados"] = {t: v for t, v in informe["rechazados"].items()
+                             if t in informe["restantes"]}
+    return pendientes_final, informe
 
 
 def recover_futuros(engine, target_date: date, args, downloader) -> dict:
@@ -633,7 +815,9 @@ def main():
     print()
 
     # PRECIOS
-    pend_precios = recover_precios(engine, target_date, args, downloader)
+    pend_precios, huecos_info = recover_precios(engine, target_date, args, downloader)
+    primer_rellenado = min((d for fs in huecos_info["rellenados"].values() for d in fs),
+                           default=None)
 
     # FUTUROS
     pend_futuros = {}
@@ -668,6 +852,10 @@ def main():
             init_tablas(engine)
             with engine.connect() as _c:
                 _ult = _c.execute(_text("SELECT MAX(fecha) FROM ticker_zscore_diario")).scalar()
+            # Un hueco rellenado cambia los z-scores de su rueda y de las que la
+            # siguen (ventana de 60 filas): recalcular desde el mas viejo.
+            if _ult is not None and primer_rellenado is not None and primer_rellenado < _a_date(_ult):
+                _ult = primer_rellenado
             _n = backfill_zscore_tickers(engine, desde=_ult)
             log(f"\nZ-SCORES acciones: {_n} filas (desde {_ult}) -> ticker_zscore_diario")
         except Exception as e:
@@ -757,6 +945,34 @@ def main():
     else:
         print(f"  PRECIOS: OK -- todos los tickers al dia ({target_date})")
 
+    from src.utils.recovery_huecos import RUEDAS_VENTANA_RECOVERY
+    _fmt = lambda fs: ", ".join(str(d) for d in fs)
+    rellenados = huecos_info["rellenados"]
+    restantes = huecos_info["restantes"]
+    if rellenados:
+        n_rell = sum(len(fs) for fs in rellenados.values())
+        print(f"\n  HUECOS rellenados: {n_rell} ruedas en {len(rellenados)} tickers "
+              f"(la mas vieja {primer_rellenado})")
+        for t, fs in sorted(rellenados.items()):
+            print(f"    +  {t:<8s}  {_fmt(fs)}")
+        print(f"     Si esas ruedas ya tenian derivadas, rehacerlas: "
+              f"compute_opciones_derivadas.py --desde {primer_rellenado} y "
+              f"ft_compute_equity.py --rebuild (el Paso 2 cubre las ultimas 10 ruedas)")
+    if restantes:
+        n_rest = sum(len(fs) for fs in restantes.values())
+        print(f"\n  HUECOS SIN RELLENAR (ultimas {RUEDAS_VENTANA_RECOVERY} ruedas): "
+              f"{n_rest} ruedas en {len(restantes)} tickers -> CASO E del checklist")
+        for t, fs in sorted(restantes.items()):
+            rech = huecos_info["rechazados"].get(t)
+            motivo = ""
+            if rech and rech["motivo"] == "escala":
+                motivo = f"  (vecinas en otra escala, dif {rech['peor']:.4%})"
+            elif rech:
+                motivo = "  (la descarga no trajo vecinas para validar)"
+            print(f"    !! {t:<8s}  {_fmt(fs)}{motivo}")
+    else:
+        print(f"\n  HUECOS: ninguno pendiente en las ultimas {RUEDAS_VENTANA_RECOVERY} ruedas")
+
     if not args.skip_futuros:
         if pend_futuros:
             print(f"\n  FUTUROS: {len(pend_futuros)} simbolos NO COMPLETADOS")
@@ -780,6 +996,19 @@ def main():
                                      for t, mf in sorted(pend_precios.items())},
                     "pend_futuros": {s: (str(mf) if mf else None)
                                      for s, mf in sorted(pend_futuros.items())},
+                    # Clave NUEVA (16/12/2026). rutina.py no la lee: el codigo
+                    # de salida y las claves de arriba no cambian por un hueco.
+                    "huecos_precios": {
+                        "restantes": {t: [str(d) for d in fs]
+                                      for t, fs in sorted(huecos_info["restantes"].items())},
+                        "rellenados": {t: [str(d) for d in fs]
+                                       for t, fs in sorted(huecos_info["rellenados"].items())},
+                        "rechazados": {t: {"fechas": [str(d) for d in v["fechas"]],
+                                           "motivo": v["motivo"],
+                                           "peor_dif": (None if v["peor"] == float("inf")
+                                                        else round(float(v["peor"]), 6))}
+                                       for t, v in sorted(huecos_info["rechazados"].items())},
+                    },
                 }, fh, indent=2)
         except Exception as e:
             log(f"[WARN] no se pudo escribir --resumen-json: {str(e)[:120]}")
