@@ -392,3 +392,35 @@ como z-scores separados -- una columna, no una vista.
 Si alguna vez se retoma, dos condiciones no negociables segun lo medido:
 umbrales por **z-score** (nunca multiplo fijo) y rotulo de **"comportamiento
 inusual"**, sin ninguna indicacion de direccion.
+
+## Movimiento esperado de opciones (16/12/2026)
+
+Bloque nuevo del informe (Streamlit, JPG y papel de trabajo) y dos columnas en la
+vista "Reaccion a balances". Medido ANTES de construir: docs/expected_move.md.
+
+- **Que muestra**: +/-1 desvio al vencimiento, EM = precio x IV_ATM x
+  raiz(DTE/365), con la IV ATM de ESE vencimiento (interpolada entre el strike de
+  abajo y el de arriba, promedio de call y put). Dos filas: ~1 semana (DTE 4-10,
+  el mas cercano a 7) y ~1 mes (DTE 21-40, el mas cercano a 30), los rangos con
+  los que se midio. Sobre el precio de REFERENCIA de la ultima rueda con
+  derivadas de opciones, la misma que usan PCR y muros.
+- **Como se lee** (va escrito debajo de la tabla): el cierre al vencimiento cayo
+  adentro el 71-74% de las veces. NO dice direccion y los bordes NO son soporte
+  ni resistencia (el precio los toca ~55% de las veces y la mitad vuelve). Por
+  eso **no vota el veredicto**: es escala, no senal.
+- **Balances**: `esperado_opc_%` = lo que priceaban las opciones al cierre previo
+  al dia 0, con el primer vencimiento que cubre el dia 0; `gap/esperado` < 1 = la
+  reaccion quedo adentro. Solo desde el 18/4/2026. Calibra (70% adentro) pero no
+  ordena mejor que el historial de gaps del ticker: va AL LADO del historial.
+- **No es** `opciones_pcr_plazo_diario.expected_move`: ese mezcla los vencimientos
+  de una ventana con DTE ponderado por OI (horizonte borroso) y queda solo para el
+  ancho de la zona de los muros.
+- Codigo: calculo PURO en `src/utils/expected_move.py` (tests en
+  `tests/test_expected_move.py`); lectura en `sintesis_data.em_por_vencimiento`
+  (una consulta indexada a `opciones_snapshot` por rueda y ticker, falla suave).
+- Cobertura medida el 16/12/2026 sobre la rueda del 15/12: 192 de 199 tickers
+  con bloque; 31 solo con ~1 mes (no listan vencimientos semanales). Los 7 sin
+  bloque no tienen IV usable cerca del precio o no tienen vencimiento en los dos
+  rangos (AMX: DTE 3 y 66). En las acciones baratas el strike ATM puede estar a
+  mas del 6% (AI a 4,57 con strikes de a 0,50): vale si es el strike inmediato de
+  la cadena, nunca un strike lejano porque al cercano le falte la IV.

@@ -28,6 +28,7 @@ import pandas as pd
 from src.data.database import query_df
 from src.data.resample_weekly import resample_a_semanal
 from src.utils.weekly_tf import rsi_macd_semanal
+from src.utils import expected_move as em_mod
 
 _VER_MAP = {"A": "Alcista", "B": "Bajista"}
 
@@ -241,6 +242,60 @@ def _opciones_plazo(ticker: str, close) -> dict:
     return out
 
 
+def em_por_vencimiento(ticker: str, fecha) -> tuple:
+    """Movimiento esperado de CADA vencimiento de una rueda (src/utils/expected_move).
+
+    Devuelve (precio_base, lista). El precio base es el de REFERENCIA de esa rueda
+    (opciones_pcr_plazo_diario.precio_sub): esta en la escala de los strikes de ese
+    dia, que es la que hace falta para encontrar el ATM. Con el close de hoy, una
+    rueda anterior a un split buscaria el ATM en otra escala. Sin precio de
+    referencia (rueda sin derivadas de opciones) devuelve (None, []).
+    """
+    ref = query_df(
+        "SELECT MAX(precio_sub) AS precio FROM opciones_pcr_plazo_diario "
+        "WHERE ticker = :t AND fecha = :f",
+        params={"t": ticker, "f": fecha},
+    )
+    precio = _f(ref.iloc[0]["precio"]) if not ref.empty else None
+    if not precio:
+        return None, []
+    df = query_df(
+        """
+        SELECT vencimiento, strike, tipo, iv
+        FROM   opciones_snapshot
+        WHERE  fecha_snapshot = :f AND ticker = :t
+          AND  (vencimiento - CAST(:f AS date)) BETWEEN 1 AND :dmax
+          AND  abs(strike / :p - 1) <= :banda
+        """,
+        params={"t": ticker, "f": fecha, "p": precio,
+                "dmax": em_mod.DTE_MAX, "banda": em_mod.BANDA_STRIKES},
+    )
+    if df.empty:
+        return precio, []
+    vencs = pd.to_datetime(df["vencimiento"]).dt.date
+    filas = zip(vencs, df["strike"], df["tipo"], df["iv"])
+    return precio, em_mod.por_vencimiento(filas, precio, pd.to_datetime(fecha).date())
+
+
+def _movimiento_esperado(ticker: str) -> dict | None:
+    """EM de ~1 semana y ~1 mes de la ULTIMA rueda con derivadas de opciones del
+    ticker: la misma rueda que el bloque de PCR y muros. Falla suave: si algo
+    falta o se rompe, el informe sigue sin este bloque."""
+    try:
+        f = query_df("SELECT MAX(fecha) AS f FROM opciones_pcr_plazo_diario WHERE ticker = :t",
+                     params={"t": ticker})
+        fecha = f.iloc[0]["f"] if not f.empty else None
+        if fecha is None or pd.isna(fecha):
+            return None
+        precio, lista = em_por_vencimiento(ticker, fecha)
+        plazos = em_mod.elegir_plazos(lista)
+        if not plazos:
+            return None
+        return {"fecha": pd.to_datetime(fecha).date(), "precio": precio, "plazos": plazos}
+    except Exception:
+        return None
+
+
 def _sector_plazo(sector: str) -> dict:
     """PCR sectorial por ventana del ultimo snapshot del sector."""
     if not sector:
@@ -308,12 +363,14 @@ def _estructura(ticker: str) -> dict:
 
 # ── Entrada principal ────────────────────────────────────────────────────────
 
-def cargar_datos_ticker(ticker: str) -> dict:
+def cargar_datos_ticker(ticker: str, con_movimiento: bool = True) -> dict:
     """
     Arma el dict completo de un ticker para el dashboard:
     secciones de display (perfil, precio) + las que consume el cerebro
     (tecnico, opciones_plazo, sector_plazo, price_action, estructura) +
     tendencia_superior (contexto TF semanal/mensual, NO vota el veredicto).
+    con_movimiento=False saltea el movimiento esperado (~0,25 s por ticker): lo
+    usa el recorrido del universo, donde no se muestra ni vota.
     """
     ticker = (ticker or "").strip().upper()
     perfil = _perfil(ticker)
@@ -338,6 +395,8 @@ def cargar_datos_ticker(ticker: str) -> dict:
             "semanal": sem["tecnico"],
         },
         "opciones_plazo": _opciones_plazo(ticker, close),
+        # Escala, no senal: NO vota el veredicto (docs/expected_move.md).
+        "movimiento_esperado": _movimiento_esperado(ticker) if con_movimiento else None,
         "sector_plazo":   _sector_plazo(perfil.get("sector")),
         "price_action":   _price_action(ticker),
         "estructura":     _estructura(ticker),
@@ -590,7 +649,7 @@ def cargar_veredictos_universo() -> list:
 
     filas = []
     for tk in listar_tickers():
-        datos = cargar_datos_ticker(tk)
+        datos = cargar_datos_ticker(tk, con_movimiento=False)
         if not (datos.get("perfil") or (datos.get("precio") or {}).get("close") is not None):
             continue
         s = sintetizar(datos)

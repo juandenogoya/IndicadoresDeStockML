@@ -1,11 +1,13 @@
 /* informe.css - estilos de la exportacion a imagen del informe descriptivo.
    Pagina unica vertical; render via WeasyPrint -> PDF -> JPG (pymupdf).
-   Altura holgada (1980px) para que TODO el informe entre en UNA pagina y no se
+   Altura holgada (2300px) para que TODO el informe entre en UNA pagina y no se
    parta en 2 (el apilado multi-pagina dejaria un hueco blanco al medio). Puede
-   quedar algo de margen blanco abajo en informes cortos: aceptable. */
+   quedar algo de margen blanco abajo en informes cortos: aceptable.
+   16/12/2026: 1980 -> 2300px al sumar el bloque "Movimiento esperado"; con
+   1980 se partian 3 de cada 10 informes (medido sobre 10 tickers). */
 
 @page {
-    size: 1080px 1980px;
+    size: 1080px 2300px;
     margin: 0;
 }
 

@@ -59,6 +59,22 @@
     </div>
   </div>
 
+  {% if movimiento %}
+  <div class="seccion">
+    <div class="titulo">Movimiento esperado (opciones)</div>
+    <div class="sub">Sobre el precio de referencia del {{ movimiento.fecha }} (${{ movimiento.precio }})</div>
+    <table>
+      <thead><tr><th>Plazo</th><th>Vence</th><th>Movimiento</th><th>Rango</th><th>IV ATM</th></tr></thead>
+      <tbody>
+        {% for p, v, m, r, iv in movimiento.filas %}
+        <tr><td>{{ p }}</td><td>{{ v }}</td><td>{{ m }}</td><td>{{ r }}</td><td>{{ iv }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <div class="pie">{{ movimiento.lectura }}</div>
+  </div>
+  {% endif %}
+
   <div class="seccion">
     <div class="titulo">Sentimiento - Sector ({{ sector.sector }})</div>
     {% if sector.filas %}

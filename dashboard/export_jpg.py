@@ -50,6 +50,7 @@ def _render_html(vista: dict) -> str:
         tec=vista["tecnico"],
         opciones=vista["opciones"],
         muros=vista["muros"],
+        movimiento=vista.get("movimiento"),
         sector=vista["sector"],
         conclusion=vista["conclusion"],
     )

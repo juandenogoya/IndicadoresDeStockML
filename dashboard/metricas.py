@@ -19,6 +19,7 @@ from src.utils.clasificacion_tecnica import (
     clasificar_tendencia_sma, clasificar_estructura_smc,
 )
 from dashboard.view import fmt, DASH, PLAZOS, PLAZO_LBL
+from src.utils.expected_move import PLAZOS as EM_PLAZOS
 
 # ── Diccionario de metricas (definicion estatica) ───────────────────────────────
 # Cada entrada: formula, ventana, fuente (tabla.columna), umbral/interpretacion.
@@ -94,6 +95,17 @@ DICCIONARIO = {
                    "IV_ATM = IV ponderada por OI a +/-5% del precio. dist recalc vs close.",
         "fuente":  "opciones_pcr_plazo_diario.resistencia_strike, resistencia_oi, resistencia_fuerza",
         "umbral":  "valido si OI >= 1000 y dist >= 15% de la zona (piso 0.5%)",
+    },
+    "movimiento_esperado": {
+        "formula": "EM = precio x IV_ATM x raiz(DTE/365): +/-1 desvio al vencimiento. "
+                   "IV_ATM = IV interpolada en el precio entre el strike de abajo y el "
+                   "de arriba, promedio de call y put, de ESE vencimiento.",
+        "ventana": "~1 semana = vencimiento con DTE 4-10 mas cercano a 7; "
+                   "~1 mes = DTE 21-40 mas cercano a 30",
+        "fuente":  "opciones_snapshot (iv) + opciones_pcr_plazo_diario.precio_sub "
+                   "(precio de referencia); src/utils/expected_move.py",
+        "umbral":  "escala, no senal: medido, ~71-74% de los cierres cae adentro; "
+                   "no vota el veredicto (docs/expected_move.md)",
     },
     "pcr_vol_sec": {
         "formula": "PCR_vol sectorial = suma put_vol / suma call_vol de los tickers del sector.",
@@ -212,6 +224,26 @@ def _seccion_opciones(datos) -> list:
     return filas
 
 
+def _seccion_movimiento(datos) -> list:
+    me = datos.get("movimiento_esperado") or {}
+    plazos = me.get("plazos") or {}
+    filas = []
+    for clave, etiqueta, *_ in EM_PLAZOS:
+        v = plazos.get(clave)
+        if not v:
+            filas.append(_fila(f"Movimiento esperado ({etiqueta})", DASH,
+                               "sin vencimiento con IV ATM en el rango", "movimiento_esperado"))
+            continue
+        filas.append(_fila(
+            f"Movimiento esperado ({etiqueta})",
+            f"+/-{v['pct'] * 100:.1f}%",
+            f"vence {v['vencimiento']} (DTE {v['dte']}); IV_ATM {v['iv'] * 100:.1f}%; "
+            f"base {fmt(me.get('precio'))} al {me.get('fecha')}; rango "
+            f"{fmt(v['inferior'])} - {fmt(v['superior'])}",
+            "movimiento_esperado"))
+    return filas
+
+
 def _seccion_sector(datos) -> list:
     sec = datos.get("sector_plazo") or {}
     filas = []
@@ -237,5 +269,6 @@ def construir_papel(datos: dict, sintesis: dict) -> list:
     return [
         {"seccion": "Tecnico", "filas": _seccion_tecnico(datos)},
         {"seccion": "Opciones por plazo (ticker)", "filas": _seccion_opciones(datos)},
+        {"seccion": "Movimiento esperado (opciones)", "filas": _seccion_movimiento(datos)},
         {"seccion": "Sector por plazo", "filas": _seccion_sector(datos)},
     ]

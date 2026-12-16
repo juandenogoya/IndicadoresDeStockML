@@ -42,8 +42,10 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+from dashboard.sintesis_data import em_por_vencimiento
 from src.data.database import query_df
 from src.utils import earnings_cobertura as ec
+from src.utils import expected_move as em_mod
 
 N_DEFAULT  = 7    # ruedas por lado (pre y post) por defecto; slider 1..10
 VOL_BASE_N = 50   # ruedas previas a la ventana para el volumen promedio de ref.
@@ -112,6 +114,18 @@ def _precios(ticker: str) -> pd.DataFrame:
     if not df.empty:
         df["fecha"] = pd.to_datetime(df["fecha"])
     return df
+
+
+def _em_evento(ticker: str, base: pd.Timestamp, dia0: pd.Timestamp):
+    """Movimiento esperado que priceaban las opciones al cierre PREVIO al dia 0:
+    IV ATM del primer vencimiento que cubre el dia 0 (src/utils/expected_move).
+    None antes del 18/4/2026 (no hay historia de opciones) o si falta el dato.
+    Falla suave: la vista no depende de esto."""
+    try:
+        _, lista = em_por_vencimiento(ticker, base.date())
+        return em_mod.para_evento(lista, dia0.date())
+    except Exception:
+        return None
 
 
 def _etiqueta_q(fpe: pd.Timestamp) -> str:
@@ -197,12 +211,15 @@ def construir_series(ticker: str, anios: list, trimestres: list,
         gap = float(px.iloc[idx]["close"]) / base_close - 1.0
         fin_idx = min(n - 1, idx + N - 1)
         post_fin = float(px.iloc[fin_idx]["close"]) / base_close - 1.0
+        em = _em_evento(ticker, px.iloc[idx - 1]["fecha"], px.iloc[idx]["fecha"])
         resumen.append({
             "quarter": etiqueta,
             "anuncio": ann.date().isoformat(),
             "timing": e["report_time"],
             "run_up_pre_%": round(run_up * 100, 2) if run_up is not None else None,
             "gap_dia0_%": round(gap * 100, 2),
+            "esperado_opc_%": round(em["pct"] * 100, 2) if em else None,
+            "gap/esperado": round(abs(gap) / em["pct"], 2) if em else None,
             "acum_post_%": round(post_fin * 100, 2),
         })
 
@@ -275,6 +292,15 @@ def construir_reaccion(tickers: list):
     st.subheader(f"{ticker} -- {len(resumen)} balances ({anios_txt}{q_txt}) "
                  f"| +/- {n_r} ruedas")
     st.dataframe(resumen, width="stretch", hide_index=True)
+    if resumen["esperado_opc_%"].notna().any():
+        st.caption(
+            "esperado_opc_% = +/-1 desvio que priceaban las opciones al cierre previo "
+            "al dia 0 (IV ATM del primer vencimiento que cubre el dia 0; si ese "
+            "vencimiento cae unos dias despues, el rango incluye esos dias). "
+            "gap/esperado < 1 = la reaccion quedo adentro. Medido sobre 439 balances: "
+            "el 70% cae adentro, pero para anticipar QUE balance se va a mover mas no "
+            "le gana al historial de gaps del propio ticker (docs/expected_move.md). "
+            "Solo existe desde el 18/4/2026, cuando arranca la historia de opciones.")
 
     base = alt.Chart(serie).encode(
         x=alt.X("offset:Q",

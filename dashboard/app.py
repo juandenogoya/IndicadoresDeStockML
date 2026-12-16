@@ -90,6 +90,16 @@ def _render(vista: dict):
             st.caption("Sin datos de opciones por plazo.")
     st.divider()
 
+    mov = vista.get("movimiento")
+    st.subheader("Movimiento esperado (opciones)")
+    if mov:
+        st.caption(f"Sobre el precio de referencia del {mov['fecha']} (${mov['precio']}).")
+        _tabla(mov["filas"], ["Plazo", "Vence", "Movimiento", "Rango", "IV ATM"])
+        st.caption(mov["lectura"])
+    else:
+        st.caption("Sin vencimientos con IV ATM en los plazos medidos.")
+    st.divider()
+
     sec = vista["sector"]
     st.subheader(f"Sentimiento - Sector ({sec['sector']})")
     if sec["filas"]:

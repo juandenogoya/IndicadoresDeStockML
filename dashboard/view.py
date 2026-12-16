@@ -11,6 +11,7 @@ from src.utils.clasificacion_tecnica import (
     clasificar_rsi, clasificar_macd, clasificar_adx,
     clasificar_tendencia_sma, clasificar_estructura_smc,
 )
+from src.utils.expected_move import PLAZOS as EM_PLAZOS, LECTURA as EM_LECTURA
 
 DASH = "-"  # marcador de celda vacia (ASCII, regla de encoding del proyecto)
 PLAZOS = ["corto", "medio", "largo"]
@@ -127,6 +128,27 @@ def _muros(datos):
              _muro_cell((op.get(p) or {}).get("call_wall"))) for p in PLAZOS]
 
 
+def _movimiento_esperado(datos):
+    """Movimiento esperado por vencimiento (~1 semana, ~1 mes). Es una ESCALA:
+    no vota el veredicto ni sugiere direccion (docs/expected_move.md)."""
+    me = datos.get("movimiento_esperado") or {}
+    plazos = me.get("plazos") or {}
+    filas = []
+    for clave, *_ in EM_PLAZOS:
+        v = plazos.get(clave)
+        if not v:
+            continue
+        filas.append((v["etiqueta"],
+                      f"{v['vencimiento']:%d/%m} ({v['dte']} d)",
+                      f"+/-{v['pct'] * 100:.1f}% (${fmt(v['usd'])})",
+                      f"{fmt(v['inferior'])} - {fmt(v['superior'])}",
+                      f"{v['iv'] * 100:.0f}%"))
+    if not filas:
+        return None
+    return {"fecha": f"{me['fecha']:%d/%m}", "precio": fmt(me.get("precio")),
+            "filas": filas, "lectura": EM_LECTURA}
+
+
 def _sector(datos):
     sec = datos.get("sector_plazo") or {}
     sector = (datos.get("perfil") or {}).get("sector") or "?"
@@ -165,6 +187,7 @@ def construir_vista(datos: dict, sintesis: dict) -> dict:
         "tecnico":    _tecnico(datos),
         "opciones":   _opciones(datos),
         "muros":      _muros(datos),
+        "movimiento": _movimiento_esperado(datos),
         "sector":     _sector(datos),
         "conclusion": _conclusion(sintesis),
     }

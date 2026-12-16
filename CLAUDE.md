@@ -353,6 +353,30 @@ Documentacion que existe hoy en docs/:
                             que se midio el 19/11. Lo que SI quedo: prominencia
                             para encontrar todos los picos, separacion temporal
                             minima y cambio de polaridad.
+- docs/expected_move.md : el "expected move" de opciones (16/12/2026), el
+                            indicador que TradingView habilito en nov/2026: IV ATM
+                            x raiz(DTE/365) por vencimiento. MEDIDO, y desde el
+                            16/12 MOSTRADO en el dashboard (informe + balances,
+                            src/utils/expected_move.py) sin votar el veredicto ni
+                            entrar en FT. Es una ESCALA, no una senal:
+                            calibrado y un poco ancho (71-74% de los cierres
+                            dentro de 1 EM contra el 68% rotulado; la IV exagera
+                            la vol realizada ~10%) y le gana a la HV20 para
+                            anticipar el TAMANO del movimiento (fuerte entre
+                            tickers; dentro del ticker debil y en 2 de 4 plazos
+                            sin balances, porque la HV ahi es casi cero). NO dice
+                            direccion, sus bordes NO son niveles (los toca el
+                            53-56% y vuelve la mitad: paseo al azar) y en balances
+                            calibra (70% dentro) pero NO ordena mejor que el
+                            promedio de las ultimas 8 reacciones del ticker. El
+                            proyecto ya lo calcula (opciones_pcr_plazo_diario.
+                            expected_move, por VENTANA con DTE ponderado por OI:
+                            horizonte borroso) y solo lo usa para el ancho de la
+                            zona de los muros; el dashboard usa el calculo POR
+                            VENCIMIENTO. Sec. 5: lo que falta (alertas en unidades
+                            de EM, sin medir) y por que los stops de FT no se
+                            pueden validar hasta abr/2027.
+                            Re-correr: scripts/oneshot/medir_expected_move.py.
 - docs/ficha_empresa.md : CUARTA infografia (5/8/2026) -- tarjeta "presentacion
                             de empresa" fondo OSCURO (4:5). La empresa contra SI
                             MISMA: ultimo Q reportado + variacion INTERANUAL (sin
@@ -1141,6 +1165,7 @@ Herramienta: `scripts/oneshot/discontinuar_estrategias_ft.py` (generico, `--dry-
 | `scripts/manual/retencion_opciones_railway.py` | Purga opciones_snapshot en RAILWAY dejando los ultimos 10 dias (causa raiz incidente 20/7: +580 MB/mes sin retencion). SOLO borra fechas verificadas replicadas en local (compara COUNT por fecha). Incluye VACUUM FULL (DELETE solo no devuelve disco). Encadenado al final de sync_opciones_railway_to_local.bat. OJO: su costo quedo MEDIDO el 29/10/2026 (docs/consumo_railway.md sec. 6) -- el VACUUM FULL reescribe los 205 MB de la tabla para recuperar ~20 MB (1 dia de 10) y genera ~205 MB de WAL/dia, cuando en un buffer rotativo esas paginas las reusa el INSERT del dia siguiente. Se deja como esta POR DECISION (no tocar lo que anda), no porque este justificado |
 | `src/utils/opciones_spool.py` | Red de seguridad en disco del snapshot de opciones (modulo puro, .csv.gz en streaming) |
 | `src/utils/precio_referencia.py` | Modulo PURO (stdlib): regla del precio de REFERENCIA del subyacente para calcular en local -- el close de `precios_diarios` manda, `precio_subyacente` de la captura solo tapa el hueco. `resolver_precio` / `factor_escala` (escala de split desde splits_aplicados) / `elegir_evento_split` (fecha real del split para el registro) / `medir_divergencias` / `escalas_sin_registro` / `cobertura_baja`. Lo usan opciones_plazo, compute_opciones_derivadas, FT oiexit y el snapshot (alerta de cobertura) |
+| `src/utils/expected_move.py` | Modulo PURO (stdlib): movimiento esperado de opciones POR VENCIMIENTO (EM = precio x IV_ATM x raiz(DTE/365), IV ATM interpolada entre los strikes que rodean al precio, promedio call/put). `iv_atm` / `movimiento` / `por_vencimiento` / `elegir_plazos` (~1 semana DTE 4-10, ~1 mes DTE 21-40) / `para_evento` (balances). Lo usan el informe y la vista de balances del dashboard via `sintesis_data.em_por_vencimiento`. ESCALA, no senal: no vota el veredicto. No confundir con `opciones_pcr_plazo_diario.expected_move` (por ventana, solo para los muros). Ver docs/expected_move.md |
 | `scripts/compute_opciones_derivadas.py` | Derivadas de opciones en LOCAL desde el crudo (HV, resumen, z-scores, PCR+muros por plazo). Paso 0 = diagnostico del precio de referencia (cuantos tickers caen al precio de la captura = huecos de precios_diarios). `--fecha` / `--desde` (recalcula en orden: los z-scores usan la historia previa). Paso [0b] de ft_run_diario.bat |
 | `scripts/sync_local.bat` | Sync Railway -> Local |
 | `scripts/sync_to_railway.bat` | Sync Local -> Railway (paso a paso) |
